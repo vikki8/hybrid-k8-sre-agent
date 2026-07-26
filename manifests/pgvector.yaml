@@ -1,0 +1,129 @@
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: pgvector-auth
+  namespace: default
+type: Opaque
+stringData:
+  POSTGRES_USER: sre
+  POSTGRES_DB: srelab
+  # change this before applying
+  POSTGRES_PASSWORD: change-me-please
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: pgvector-data
+  namespace: default
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pgvector-init
+  namespace: default
+data:
+  01-schema.sql: |
+    CREATE EXTENSION IF NOT EXISTS vector;
+
+    -- Curated knowledge: symptom -> root cause -> fix.
+    CREATE TABLE IF NOT EXISTS runbooks (
+        id           bigserial PRIMARY KEY,
+        title        text NOT NULL,
+        component    text NOT NULL,
+        symptom      text NOT NULL,
+        root_cause   text NOT NULL,
+        remediation  text NOT NULL,
+        embedding    vector(384),
+        created_at   timestamptz DEFAULT now()
+    );
+
+    -- Every diagnosis the agent produces, plus ground truth when known.
+    CREATE TABLE IF NOT EXISTS incidents (
+        id                bigserial PRIMARY KEY,
+        occurred_at       timestamptz DEFAULT now(),
+        signal_summary    jsonb,
+        agent_hypothesis  text,
+        agent_confidence  real,
+        agent_evidence    jsonb,
+        ground_truth      text,
+        injected_fault    text,
+        scored_correct    boolean,
+        embedding         vector(384)
+    );
+
+    CREATE INDEX IF NOT EXISTS runbooks_embedding_idx
+        ON runbooks USING hnsw (embedding vector_cosine_ops);
+
+    CREATE INDEX IF NOT EXISTS incidents_embedding_idx
+        ON incidents USING hnsw (embedding vector_cosine_ops);
+
+    CREATE INDEX IF NOT EXISTS incidents_occurred_idx
+        ON incidents (occurred_at DESC);
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pgvector
+  namespace: default
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: {app: pgvector}
+  template:
+    metadata:
+      labels: {app: pgvector}
+    spec:
+      enableServiceLinks: false
+      nodeSelector:
+        kubernetes.io/hostname: ip-172-31-27-239.ec2.internal
+      containers:
+        - name: postgres
+          image: pgvector/pgvector:pg17
+          envFrom:
+            - secretRef: {name: pgvector-auth}
+          env:
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          ports:
+            - containerPort: 5432
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {memory: 768Mi}
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/postgresql/data}
+            - {name: init, mountPath: /docker-entrypoint-initdb.d}
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "pg_isready -U $POSTGRES_USER -d $POSTGRES_DB"]
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          livenessProbe:
+            exec:
+              command: ["sh", "-c", "pg_isready -U $POSTGRES_USER -d $POSTGRES_DB"]
+            initialDelaySeconds: 60
+            periodSeconds: 30
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: pgvector-data}
+        - name: init
+          configMap: {name: pgvector-init}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pgvector
+  namespace: default
+  labels: {app: pgvector}
+spec:
+  selector: {app: pgvector}
+  ports:
+    - {name: postgres, port: 5432, targetPort: 5432}

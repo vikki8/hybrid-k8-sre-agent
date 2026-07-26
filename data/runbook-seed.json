@@ -1,0 +1,142 @@
+[
+  {
+    "title": "Node NotReady after stop/start, kubelet crashlooping on CRI socket",
+    "component": "containerd",
+    "symptom": "Node shows NotReady. kubelet restart counter climbing. Logs show: dial unix /run/containerd/containerd.sock: connect: no such file or directory, and 'validate CRI v1 runtime API' failure. systemctl is-active containerd returns inactive. Node was working before it was stopped and started.",
+    "root_cause": "containerd was started with 'systemctl restart' rather than 'systemctl enable --now', so it was never enabled for boot. The service ran only because it had been started manually. On the first reboot or stop/start it did not come up, and the kubelet cannot reach the CRI socket.",
+    "remediation": "systemctl enable --now containerd; systemctl restart kubelet. Then verify with 'systemctl is-enabled containerd' on every node. Any service configured by a hand-run script should be validated with a reboot, not a restart."
+  },
+  {
+    "title": "Instance store empty after EC2 stop/start",
+    "component": "aws-instance-store",
+    "symptom": "After stopping and starting an EC2 instance, /mnt/models is empty or df shows the root filesystem instead of the NVMe device. Applications re-download their data. The fstab entry exists but the mount did not happen.",
+    "root_cause": "EC2 stop/start wipes the instance store's filesystem, not just its data. The device returns raw with no filesystem, so the fstab entry fails. Because the entry uses nofail, the boot succeeds silently and nothing reports the missing mount.",
+    "remediation": "Replace the fstab entry with a systemd oneshot unit that checks for a filesystem with blkid, runs mkfs if absent, then mounts. Order it Before=kubelet.service so pods never bind the path before the mount exists."
+  },
+  {
+    "title": "Script would format the root disk: NVMe device names are not stable",
+    "component": "aws-instance-store",
+    "symptom": "A device-preparation script works on one node and fails or behaves dangerously on another, despite identical AMI, instance type, and launch. lsblk shows nvme0n1 as the EBS root on one node and as the instance store on another.",
+    "root_cause": "NVMe enumeration order is not guaranteed on EC2. A script that excludes a device by name (for example, skipping nvme0n1 and formatting whatever else it finds) will target the root volume on any node where enumeration differs.",
+    "remediation": "Never identify a block device by assumed name. Resolve the root disk with 'findmnt -no SOURCE /' plus lsblk PKNAME. Identify the target positively by model string: AWS reports instance store as 'Amazon EC2 NVMe Instance Storage' and EBS as 'Amazon Elastic Block Store'. Also skip devices with child partitions or an existing mount."
+  },
+  {
+    "title": "Pod writes to the wrong disk: hostPath bound before the mount existed",
+    "component": "kubernetes-storage",
+    "symptom": "Root filesystem filling up while the intended data volume sits nearly empty. A pod using a hostPath volume appears healthy and is writing data, but the data is not on the mounted device. df on the host shows the mount is present and unused.",
+    "root_cause": "The pod bound the hostPath directory before the filesystem was mounted over it. The pod's mount namespace still references the original directory on the root disk, which is now shadowed by the later mount. hostPath with type Directory only checks that the path exists, not that it is a mountpoint.",
+    "remediation": "Order the mount unit Before=kubelet.service so mounts always precede pod binding. To recover shadowed data: mount --bind / /tmp/rootview, then move the directory from /tmp/rootview/<path> onto the real mount, then umount /tmp/rootview."
+  },
+  {
+    "title": "S3 backup looks successful but contains nothing",
+    "component": "backup",
+    "symptom": "A backup object exists in S3 with a plausible name but is only a few kilobytes when it should be gigabytes. The command that created it appeared to succeed. A restore from this object produces garbage or an empty directory.",
+    "root_cause": "In a pipeline such as 'tar -cf - dir | aws s3 cp - s3://bucket/file', a failure in tar does not fail the pipeline. The shell reports the exit status of the last command, so the upload of an empty stream is reported as success.",
+    "remediation": "Set 'set -o pipefail' before any pipeline whose earlier stages can fail. Verify the resulting object size explicitly. A backup that appears valid and is not is worse than no backup, because the restore path will trust it."
+  },
+  {
+    "title": "Node stays NotReady for many minutes after start",
+    "component": "systemd",
+    "symptom": "After an instance start, the node takes far longer than usual to join the cluster, or never joins. kubelet is not running and systemd shows a job still in progress. No errors from the kubelet itself.",
+    "root_cause": "A systemd unit ordered Before=kubelet.service is performing a slow or failing operation, such as downloading data from object storage. With a long TimeoutStartSec the kubelet is blocked for the duration.",
+    "remediation": "Only fast, local operations should gate the kubelet. Mounting a filesystem is appropriate; downloading gigabytes is not. Remove Before=kubelet.service from any unit that does network I/O, and let the application wait instead of the node."
+  },
+  {
+    "title": "too many open files: inotify instance limit exhausted",
+    "component": "kernel",
+    "symptom": "Diffuse failures across unrelated pods. Log lines such as 'failed to create fsnotify watcher: too many open files'. Controller-runtime based operators crashloop with 'unable to start manager {\"error\": \"too many open files\"}' immediately after registering webhooks and loading TLS certificates. Memory and CPU are normal. No single application is at fault.",
+    "root_cause": "The kernel default fs.inotify.max_user_instances is 128. A node running a CNI agent, a proxy, a log collector, kubelet, containerd and several operators exhausts it. Each process that fails is a victim, not the cause.",
+    "remediation": "Set fs.inotify.max_user_instances=1024 and fs.inotify.max_user_watches=524288 in /etc/sysctl.d/, run sysctl --system, then restart affected pods. Applies node-wide and takes effect immediately. Count current usage with: find /proc/*/fd -lname 'anon_inode:inotify' | wc -l"
+  },
+  {
+    "title": "DaemonSet reports DESIRED 0 with no error",
+    "component": "kubernetes-scheduling",
+    "symptom": "A DaemonSet is installed successfully but shows 0 desired, 0 current, 0 ready. No events, no pods, no error messages anywhere. The nodeSelector and tolerations look correct in kubectl get ds output.",
+    "root_cause": "The pod template carries a required nodeAffinity that no node satisfies. The DaemonSet controller excludes non-matching nodes from its desired count silently. Affinity does not appear in standard kubectl get ds output, so it looks identical to a broken selector. The NVIDIA device plugin chart is a common instance, requiring Node Feature Discovery labels.",
+    "remediation": "Inspect it directly: kubectl get ds <name> -o jsonpath='{.spec.template.spec.affinity}'. Either apply the labels the affinity requires, or set affinity: null in the chart values."
+  },
+  {
+    "title": "Prometheus silently ignores a ServiceMonitor, Probe, or PrometheusRule",
+    "component": "prometheus-operator",
+    "symptom": "The object is created successfully and appears in kubectl get output, but its metrics never arrive and its rules never load. No errors in the Prometheus operator logs or the Prometheus pod.",
+    "root_cause": "kube-prometheus-stack configures Prometheus to select only objects carrying a release label matching the Helm release name. Objects without it are valid Kubernetes resources that Prometheus never looks at.",
+    "remediation": "Add 'release: <helm-release-name>' to the object's metadata.labels. Alternatively set serviceMonitorSelectorNilUsesHelmValues, probeSelectorNilUsesHelmValues and ruleSelectorNilUsesHelmValues to false. Verify loading via the Prometheus API rather than kubectl: /api/v1/rules and /api/v1/targets."
+  },
+  {
+    "title": "Application fails to start because a Kubernetes Service name collides with its config prefix",
+    "component": "kubernetes-networking",
+    "symptom": "An application crashloops on startup with a configuration parse error, complaining that a port or address setting is a URI when it expects an integer. Example: 'VLLM_PORT tcp://10.96.0.1:8000 appears to be a URI'. The application works outside Kubernetes with identical settings.",
+    "root_cause": "Kubernetes injects legacy Docker-link environment variables for every Service in the namespace into every pod, uppercased. A Service named 'vllm' produces VLLM_PORT, VLLM_SERVICE_HOST and similar. If the application reads an environment variable with the same name, it receives Kubernetes' value instead of its own.",
+    "remediation": "Set enableServiceLinks: false in the pod spec. This disables the legacy injection entirely and is good hygiene generally. Renaming the Service also works but leaves the trap for the next application in that namespace."
+  },
+  {
+    "title": "Deployment stuck Pending forever after an update, cluster looks healthy",
+    "component": "kubernetes-scheduling",
+    "symptom": "After patching a Deployment, a new pod sits Pending indefinitely while the old pod keeps running. No crash, no restarts, no errors. Events show insufficient resources for a scarce resource such as nvidia.com/gpu.",
+    "root_cause": "The default RollingUpdate strategy starts the new pod before terminating the old one, requiring the resource to be available twice. When the resource cannot be double-allocated, the new pod waits for a resource the old pod holds, and the old pod waits for the new one to become Ready. Deadlock with no error.",
+    "remediation": "Set strategy.type: Recreate for any Deployment consuming a resource that cannot be double-allocated, such as a single GPU or a ReadWriteOnce volume on a specific node."
+  },
+  {
+    "title": "MPI job fails with a missing shared library that exists in the image",
+    "component": "mpi-nccl",
+    "symptom": "An MPI job fails with 'libnccl.so.2: cannot open shared object file: No such file or directory'. The same binary runs correctly in a standalone pod using the same image. ldd resolves the library, and LD_LIBRARY_PATH in the container includes its directory.",
+    "root_cause": "The MPI launcher reaches worker pods over SSH. sshd constructs a fresh environment for each session and does not inherit the environment of PID 1. The binary therefore starts without LD_LIBRARY_PATH and cannot locate libraries that are present on disk.",
+    "remediation": "Pass '-x LD_LIBRARY_PATH' to mpirun so it forwards the launcher's value to every rank. Note that all -x flags must appear before the binary path; anything after it is parsed by the application, not by mpirun."
+  },
+  {
+    "title": "NCCL hangs at bootstrap with no error output",
+    "component": "mpi-nccl",
+    "symptom": "A multi-node NCCL job starts, ranks initialise, and then nothing happens. No error, no progress, no timeout for 30 minutes. GPU utilisation is zero.",
+    "root_cause": "Either NCCL_SOCKET_IFNAME names an interface that does not carry inter-node traffic, or the security group does not permit ephemeral TCP ports between nodes. NCCL opens ports across the whole range between ranks, so per-port firewall rules do not cover it.",
+    "remediation": "Set NCCL_SOCKET_IFNAME to the correct interface: eth0 inside pods with an overlay CNI, the host NIC name such as ens5 when using hostNetwork. In AWS, add a security group rule allowing all traffic where the source is the security group itself. Set activeDeadlineSeconds on the job so a hang fails fast rather than occupying GPUs for the 30 minute NCCL default."
+  },
+  {
+    "title": "Small requests succeed, large requests hang: MTU mismatch",
+    "component": "networking",
+    "symptom": "DNS resolves, pings succeed, small HTTP requests work. Anything with a real payload hangs with no error. TCP connections establish and then stall. The problem appears application-specific but affects multiple unrelated services.",
+    "root_cause": "Path MTU is smaller than the interface MTU somewhere along the route, typically because of tunnel encapsulation. Packets larger than the true path MTU are dropped without notification. TCP clamps MSS to the route MTU, so a wrong-but-lower value still works while a wrong-and-higher value fails only for large payloads.",
+    "remediation": "Check the route MTU inside a pod: 'ip route' shows the effective value, which can differ from 'ip link'. The route value is the one that matters. Test the boundary with 'ping -M do -s <size>' to find where it breaks. With Cilium, the MTU Helm value is the underlay MTU and Cilium subtracts encapsulation overhead itself, so do not pre-subtract."
+  },
+  {
+    "title": "Exporter initialises successfully then gets OOMKilled",
+    "component": "monitoring",
+    "symptom": "A metrics exporter starts, logs successful initialisation of its subsystems, then the container terminates. Restart count climbs. Last state shows OOMKilled or exit code 137. Logs look healthy right up to the moment it dies.",
+    "root_cause": "The memory limit was set from the exporter's idle footprint rather than its working set. Initialisation is cheap; collection is not. DCGM exporter for example needs roughly 1Gi once it begins polling GPU fields, though it initialises comfortably in 256Mi.",
+    "remediation": "Raise the memory limit and observe actual usage with kubectl top before tuning down. Check lastState.terminated for OOMKilled rather than reading only the logs, since the logs will not mention it."
+  },
+  {
+    "title": "kubectl logs shows stale errors after a fix",
+    "component": "kubectl",
+    "symptom": "After applying a fix and restarting a Deployment, kubectl logs deploy/<name> still shows the original error. The fix appears not to have worked.",
+    "root_cause": "When multiple ReplicaSets exist, kubectl logs deploy/<name> selects an arbitrary matching pod, often an old one that is still terminating or crashlooping. It reports which pod it chose, but that line is easy to miss.",
+    "remediation": "Select the newest pod explicitly: POD=$(kubectl get pods -l app=<name> --sort-by=.metadata.creationTimestamp -o jsonpath='{.items[-1].metadata.name}'); kubectl logs $POD. Clean up ReplicaSets with 0 desired replicas."
+  },
+  {
+    "title": "Debug tools missing inside a container",
+    "component": "kubernetes",
+    "symptom": "kubectl exec into a pod fails with 'executable file not found in $PATH' for common tools such as curl, wget, or a shell. The container is running normally.",
+    "root_cause": "The image is distroless or minimal and contains only the application binary and its runtime dependencies. This is increasingly common for operator and exporter images.",
+    "remediation": "Do not assume debug tools exist. Query in-cluster HTTP services through the apiserver proxy instead: kubectl -n <ns> get --raw '/api/v1/namespaces/<ns>/services/<svc>:<port>/proxy/<path>'. For interactive debugging use kubectl debug with an ephemeral container, or run a separate nicolaka/netshoot pod."
+  },
+  {
+    "title": "Security group rule scoped to a /32 does not work",
+    "component": "aws-networking",
+    "symptom": "Inbound rules scoped to a specific source IP time out, while a rule on the same security group with source 0.0.0.0/0 works from the same client. The client's IP as reported by an IP echo service matches the rule exactly.",
+    "root_cause": "The ISP egresses from an address pool, so the source address seen by a given destination is not necessarily the one an echo service reports. Residential connections also rotate addresses.",
+    "remediation": "Capture the actual source with tcpdump on the instance: tcpdump -ni <iface> 'tcp port <port> and tcp[tcpflags] & tcp-syn != 0'. For durable access use SSM Session Manager, which requires no inbound rules at all."
+  },
+  {
+    "title": "Helm --set with dotted keys produces a nested map",
+    "component": "helm",
+    "symptom": "A nodeSelector or label set via --set does not match any node. Inspecting the rendered resource shows a nested structure such as {lab: {webkaya: {com/gpu: value}}} rather than the intended single key with dots.",
+    "root_cause": "Helm interprets dots in --set keys as path separators. Backslash escaping works in principle but rarely survives shell quoting intact.",
+    "remediation": "Use a values file for any key containing dots. A values file is also the record of what is deployed, which --set is not. Note that helm upgrade without --reuse-values silently drops every value not restated."
+  },
+  {
+    "title": "vLLM or other LLM server returns 400 Bad Request on every completion",
+    "component": "vllm",
+    "symptom": "Requests to /v1/chat/completions fail with HTTP 400. Short test prompts succeed while real requests fail. The client raises on raise_for_status without showing the server's message.",
+    "root_cause": "The prompt exceeds the server's configured maximum context length. The total budget is max_model_len minus max_tokens for the response minus the system prompt, so a large payload of collected data can easily exceed it even when the request looks reasonable.",
+    "remediation": "Compute the character budget as (max_model_len - max_tokens - system_prompt_tokens) * 4 and trim the payload before sending. Always surface the server's response body on error rather than raising on status alone: the 400 body names the exact limit and the actual token count."
+  }
+]

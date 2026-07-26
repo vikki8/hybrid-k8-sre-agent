@@ -1,0 +1,58 @@
+[
+  {
+    "title": "Cilium agents stuck waiting for operator to register CRDs after a Helm upgrade",
+    "component": "cilium",
+    "symptom": "After a helm upgrade enabling a Cilium feature, some cilium agent pods sit at 0/1 Running and log repeatedly: 'Still waiting for Cilium Operator to register CRDs' naming ciliumenvoyconfigs.cilium.io and ciliumclusterwideenvoyconfigs.cilium.io. cilium status reports 'Operator: OK'. Hubble relay and UI pods are stuck ContainerCreating. Pod networking still works and the cluster keeps serving traffic.",
+    "root_cause": "The enabled feature requires CRDs that the Cilium operator creates. The helm flag rollOutCiliumPods=true restarts the agent DaemonSet but not the operator Deployment, so the operator continued running with pre-upgrade configuration and never created them. The status summary reports the operator as healthy because it is running, merely stale.",
+    "remediation": "kubectl -n kube-system rollout restart deploy/cilium-operator, then wait for the CRDs to appear with kubectl get crd | grep ciliumenvoyconfig. Agents proceed within seconds. To confirm the diagnosis, compare the operator's startup log timestamp against the time of the helm upgrade: if the operator started first, it is stale."
+  },
+  {
+    "title": "Gateway service EXTERNAL-IP stays pending and externalIPs patch silently reverts",
+    "component": "cilium-gateway",
+    "symptom": "A Cilium Gateway reports Programmed: False with reason AddressNotAssigned. The generated cilium-gateway-<name> Service of type LoadBalancer shows EXTERNAL-IP <pending>. Patching spec.externalIPs reports 'service patched' but reading the field back returns empty every time. Port 80 refuses connections even from the node itself.",
+    "root_cause": "There is no cloud controller manager on a self-managed kubeadm cluster, so nothing assigns a LoadBalancer address. Cilium's gateway controller owns the generated Service and reconciles any external edit away, so spec.externalIPs never persists. AddressNotAssigned refers to status.loadBalancer.ingress, which only Cilium's LB-IPAM populates.",
+    "remediation": "Create a CiliumLoadBalancerIPPool (apiVersion cilium.io/v2, not v2alpha1) with a serviceSelector matching the label io.cilium.gateway/owning-gateway set to the gateway name, and a blocks entry containing the address to assign. Cilium then populates the Service status and the Gateway becomes Programmed within about 20 seconds."
+  },
+  {
+    "title": "GPU pod fails with UnexpectedAdmissionError after a node restart",
+    "component": "nvidia-device-plugin",
+    "symptom": "After stopping and starting a GPU node, a pod requesting nvidia.com/gpu shows status UnexpectedAdmissionError and never recovers. A replacement pod created afterwards schedules and runs normally. The node itself is Ready and nvidia-smi works on the host.",
+    "root_cause": "A race during node startup. The kubelet admitted the pod before the NVIDIA device plugin re-registered the GPU as an allocatable resource, then found nvidia.com/gpu unavailable at admission time. The device plugin registers a few seconds after the kubelet begins admitting pods.",
+    "remediation": "Delete the failed pod; the controller creates a replacement that schedules correctly. The pod is not recoverable in place. Expect one of these after every GPU node restart and treat it as noise unless replacements also fail."
+  },
+  {
+    "title": "Every pod in the cluster shows exit 255 with reason Unknown simultaneously",
+    "component": "kubernetes",
+    "symptom": "Dozens of pods across unrelated namespaces all report 'previously Unknown (exit 255)' in their last terminated state, with restart counts incrementing at the same moment. Nodes report Ready. Secondary symptoms follow: elevated etcd apply latency, control plane CPU saturation, log ingestion rate limits, metrics API returning 503.",
+    "root_cause": "A node or cluster restart. Exit code 255 with reason Unknown is what the kubelet records when it loses track of a container across a restart rather than observing it exit. Uniform, simultaneous failure across unrelated components can only be an infrastructure event; it is never dozens of independent application faults. The CPU, etcd and logging symptoms are downstream consequences of everything rescheduling at once.",
+    "remediation": "Wait for the recovery storm to settle, usually five to ten minutes. Then check for pods that cannot self-recover, particularly those needing a device plugin resource. Do not diagnose the downstream symptoms as causes: the restart is the root cause and the resource pressure is its effect."
+  },
+  {
+    "title": "PromQL query returns empty because operand label sets do not match",
+    "component": "prometheus",
+    "symptom": "A PromQL expression that looks correct returns an empty result with no error. Both sides of the binary operator return data when queried on their own. Example: node_load1 / count(node_cpu_seconds_total{mode=\"idle\"}) by (instance) yields nothing.",
+    "root_cause": "Binary operators in PromQL require all labels to match between operands by default. An aggregation with 'by (instance)' produces a vector labelled only with instance, while the other side still carries job, namespace, pod and others. No pairs match, so the result is empty rather than an error.",
+    "remediation": "Use explicit vector matching: node_load1 / on(instance) group_left count by (instance) (node_cpu_seconds_total{mode=\"idle\"}). Test both operands separately first, then the join. An empty result from a syntactically valid query is nearly always a label matching problem."
+  },
+  {
+    "title": "systemd oneshot unit changes have no effect after editing its script",
+    "component": "systemd",
+    "symptom": "A script referenced by a systemd oneshot unit is edited, then systemctl start is run, and the new behaviour does not occur. systemctl status shows the unit as active (exited) with an old timestamp and the process ran for only milliseconds.",
+    "root_cause": "A Type=oneshot unit with RemainAfterExit=yes stays in the active state after completing. systemctl start on an already-active unit is a no-op and does not re-execute ExecStart.",
+    "remediation": "Use systemctl restart rather than start to force re-execution. Check the Active timestamp against the time of the edit to confirm which version actually ran."
+  },
+  {
+    "title": "Loki rejects log entries after a cluster restart",
+    "component": "loki",
+    "symptom": "Loki logs 'entry too far behind, entry timestamp is X, oldest acceptable timestamp is Y' and 'ingestion rate limit exceeded for user fake'. Log volume in Grafana shows a large spike then gaps. Occurs shortly after a cluster or node restart.",
+    "root_cause": "Two independent effects of the same event. The log collector buffered entries while Loki was unavailable and replayed them once it returned; entries older than Loki's accept window are rejected. Separately, the replay burst plus every component logging its startup exceeds the default per-tenant ingestion rate limit.",
+    "remediation": "Both are self-limiting and resolve as the backlog drains. If they persist, raise limits_config.reject_old_samples_max_age and limits_config.ingestion_rate_mb. Treat these as symptoms of a restart, not as a Loki fault."
+  },
+  {
+    "title": "Kubernetes Probe or ServiceMonitor object missing entirely rather than misconfigured",
+    "component": "prometheus-operator",
+    "symptom": "A blackbox probe target does not appear in Prometheus. The blackbox exporter is healthy, the module exists in its config, and other probes work. No errors anywhere.",
+    "root_cause": "The Probe object was never created. Applying a multi-document manifest can partially fail, or a step was skipped when following a procedure out of order. Absence produces no error because there is nothing to report on.",
+    "remediation": "kubectl get probe -A and compare against what should exist. Verify the target list from the Prometheus API rather than from kubectl: /api/v1/targets?state=active shows what is actually being scraped. Note that Prometheus can take a minute to reload after a new Probe is created, so a stale target list is not proof of failure."
+  }
+]

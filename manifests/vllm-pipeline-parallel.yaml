@@ -1,0 +1,215 @@
+---
+# Stable address for the Ray head. Created first so the worker can resolve it
+# before the head pod exists.
+apiVersion: v1
+kind: Service
+metadata:
+  name: ray-head
+  namespace: default
+  labels: {app: ray-head}
+spec:
+  selector: {app: ray-head}
+  clusterIP: None          # headless: Ray needs the pod IP, not a virtual IP
+  ports:
+    - {name: gcs, port: 6379, targetPort: 6379}
+    - {name: client, port: 10001, targetPort: 10001}
+    - {name: dashboard, port: 8265, targetPort: 8265}
+    - {name: objmgr, port: 8076, targetPort: 8076}
+    - {name: nodemgr, port: 8077, targetPort: 8077}
+---
+# The OpenAI-compatible endpoint. Named `vllm` so the agent, blackbox probe and
+# ServiceMonitor need no changes.
+apiVersion: v1
+kind: Service
+metadata:
+  name: vllm
+  namespace: default
+  labels: {app: vllm}
+spec:
+  selector: {app: ray-head}
+  ports:
+    - {name: http, port: 8000, targetPort: 8000}
+---
+# ---------------------------------------------------------------------------
+# WORKER — GPU2. Starts first so the head finds 2 GPUs without a race.
+# ---------------------------------------------------------------------------
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ray-worker
+  namespace: default
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: {app: ray-worker}
+  template:
+    metadata:
+      labels: {app: ray-worker}
+    spec:
+      enableServiceLinks: false
+      nodeSelector:
+        kubernetes.io/hostname: ip-172-31-79-247.ec2.internal
+      tolerations:
+        - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
+      containers:
+        - name: ray-worker
+          image: vllm/vllm-openai:v0.26.0
+          command: ["/bin/bash", "-lc", "--"]
+          args:
+            - |
+              set -euo pipefail
+              echo "=== installing ray ==="
+              pip install --no-cache-dir -q "ray[default]==2.40.0"
+              python3 -c "import ray; print('ray', ray.__version__)"
+
+              echo "=== waiting for GCS at ray-head:6379 ==="
+              for i in $(seq 1 120); do
+                if python3 -c "import socket; socket.create_connection(('ray-head.default.svc',6379),2).close()" 2>/dev/null; then
+                  echo "GCS reachable"; break
+                fi
+                echo "  waiting ($i)"; sleep 5
+              done
+
+              MY_IP=$(hostname -i | awk '{print $1}')
+              echo "=== joining as worker, node-ip $MY_IP ==="
+              exec ray start \
+                --address=ray-head.default.svc:6379 \
+                --node-ip-address="$MY_IP" \
+                --num-gpus=1 \
+                --object-manager-port=8076 \
+                --node-manager-port=8077 \
+                --block
+          env:
+            - {name: HF_HOME, value: /mnt/models/hf}
+            - {name: NCCL_SOCKET_IFNAME, value: eth0}
+            - {name: NCCL_IB_DISABLE, value: "1"}
+            - {name: NCCL_NET_PLUGIN, value: none}
+            - {name: NCCL_DEBUG, value: WARN}
+            - {name: RAY_DEDUP_LOGS, value: "0"}
+            - {name: VLLM_HOST_IP, valueFrom: {fieldRef: {fieldPath: status.podIP}}}
+          ports:
+            - {containerPort: 8076}
+            - {containerPort: 8077}
+          resources:
+            requests: {cpu: "2", memory: 6Gi}
+            limits:
+              nvidia.com/gpu: 1
+              memory: 11Gi
+          volumeMounts:
+            - {name: models, mountPath: /mnt/models}
+            - {name: shm, mountPath: /dev/shm}
+      volumes:
+        - name: models
+          hostPath: {path: /mnt/models, type: Directory}
+        - name: shm
+          emptyDir: {medium: Memory, sizeLimit: 6Gi}
+---
+# ---------------------------------------------------------------------------
+# HEAD — GPU1. Starts Ray, waits for the worker's GPU, then launches vLLM.
+# ---------------------------------------------------------------------------
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vllm
+  namespace: default
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: {app: ray-head}
+  template:
+    metadata:
+      labels: {app: ray-head}
+    spec:
+      enableServiceLinks: false          # stops VLLM_PORT being injected
+      nodeSelector:
+        kubernetes.io/hostname: ip-172-31-65-76.ec2.internal
+      tolerations:
+        - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
+      containers:
+        - name: vllm-head
+          image: vllm/vllm-openai:v0.26.0
+          command: ["/bin/bash", "-lc", "--"]
+          args:
+            - |
+              set -euo pipefail
+              echo "=== installing ray ==="
+              pip install --no-cache-dir -q "ray[default]==2.40.0"
+              python3 -c "import ray; print('ray', ray.__version__)"
+
+              MY_IP=$(hostname -i | awk '{print $1}')
+              echo "=== starting ray head, node-ip $MY_IP ==="
+              ray start --head \
+                --node-ip-address="$MY_IP" \
+                --port=6379 \
+                --dashboard-host=0.0.0.0 \
+                --num-gpus=1 \
+                --object-manager-port=8076 \
+                --node-manager-port=8077
+
+              echo "=== waiting for 2 GPUs in the cluster ==="
+              python3 - <<'PY'
+              import ray, sys, time
+              ray.init(address="auto", log_to_driver=False)
+              for i in range(180):
+                  res = ray.cluster_resources()
+                  gpus = res.get("GPU", 0)
+                  nodes = len([n for n in ray.nodes() if n["Alive"]])
+                  print(f"  nodes={nodes} gpus={gpus}", flush=True)
+                  if gpus >= 2:
+                      print("cluster ready", flush=True)
+                      sys.exit(0)
+                  time.sleep(5)
+              print("FATAL: worker never joined, only %s GPU(s)" % gpus, flush=True)
+              sys.exit(1)
+              PY
+
+              echo "=== starting vLLM with pipeline_parallel_size=2 ==="
+              exec python3 -m vllm.entrypoints.openai.api_server \
+                --model Qwen/Qwen2.5-14B-Instruct \
+                --pipeline-parallel-size 2 \
+                --distributed-executor-backend ray \
+                --dtype bfloat16 \
+                --gpu-memory-utilization 0.90 \
+                --max-model-len 8192 \
+                --host 0.0.0.0 \
+                --port 8000
+          env:
+            - {name: HF_HOME, value: /mnt/models/hf}
+            - {name: NCCL_SOCKET_IFNAME, value: eth0}
+            - {name: NCCL_IB_DISABLE, value: "1"}
+            - {name: NCCL_NET_PLUGIN, value: none}
+            - {name: NCCL_DEBUG, value: WARN}
+            - {name: RAY_DEDUP_LOGS, value: "0"}
+            - {name: VLLM_HOST_IP, valueFrom: {fieldRef: {fieldPath: status.podIP}}}
+            - name: VLLM_API_KEY
+              valueFrom:
+                secretKeyRef: {name: vllm-api-key, key: key}
+          ports:
+            - {containerPort: 8000}
+            - {containerPort: 6379}
+            - {containerPort: 8265}
+            - {containerPort: 10001}
+            - {containerPort: 8076}
+            - {containerPort: 8077}
+          resources:
+            requests: {cpu: "2", memory: 8Gi}
+            limits:
+              nvidia.com/gpu: 1
+              memory: 13Gi
+          volumeMounts:
+            - {name: models, mountPath: /mnt/models}
+            - {name: shm, mountPath: /dev/shm}
+          readinessProbe:
+            httpGet: {path: /health, port: 8000}
+            initialDelaySeconds: 240
+            periodSeconds: 15
+            failureThreshold: 80
+      volumes:
+        - name: models
+          hostPath: {path: /mnt/models, type: Directory}
+        - name: shm
+          emptyDir: {medium: Memory, sizeLimit: 8Gi}

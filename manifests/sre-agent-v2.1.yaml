@@ -1,0 +1,919 @@
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sre-agent-code
+  namespace: default
+data:
+  requirements.txt: |
+    fastapi==0.115.6
+    uvicorn[standard]==0.34.0
+    httpx==0.28.1
+    kubernetes==31.0.0
+    pydantic==2.10.4
+    psycopg[binary]==3.2.3
+    fastembed==0.5.1
+
+  lognovelty.py: |
+    """Separate signal from permanent background noise in logs.
+
+    A line that has appeared at the same rate for hours carries no information about
+    now. Only lines that are new, or whose rate has materially increased, are evidence.
+    """
+    import re
+    from collections import Counter
+
+    _NORMALISERS = [
+        (re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I), "<UUID>"),
+        (re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}[.\d]*Z?"), "<TS>"),
+        (re.compile(r"\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b"), "<IP>"),
+        (re.compile(r"\b[0-9a-f]{12,}\b", re.I), "<HEX>"),
+        (re.compile(r"\b\d+(\.\d+)?(ms|s|us|ns|KiB|MiB|GiB|B)\b"), "<DUR>"),
+        (re.compile(r"\b\d+\b"), "<N>"),
+        (re.compile(r"\s+"), " "),
+    ]
+
+    ELEVATION_FACTOR = 3.0
+
+
+    def fingerprint(line: str) -> str:
+        """Collapse a log line to its shape, ignoring variable parts."""
+        s = line
+        for pattern, replacement in _NORMALISERS:
+            s = pattern.sub(replacement, s)
+        return s.strip()[:200]
+
+
+    def novel_lines(current, baseline, window_min, baseline_min, limit=15):
+        """Return lines that are new or elevated relative to the baseline window.
+
+        current/baseline are lists of {"source": str, "line": str}.
+        """
+        if not current:
+            return {"novel": [], "suppressed_recurring": 0, "baseline_available": bool(baseline)}
+
+        cur_counts = Counter(fingerprint(e["line"]) for e in current)
+        base_counts = Counter(fingerprint(e["line"]) for e in baseline)
+
+        # No baseline yet (Loki recently started) - show everything, deduplicated.
+        if not baseline:
+            seen = set()
+            out = []
+            for e in current:
+                fp = fingerprint(e["line"])
+                if fp in seen:
+                    continue
+                seen.add(fp)
+                out.append({
+                    "source": e["source"],
+                    "line": e["line"][:250],
+                    "occurrences_now": cur_counts[fp],
+                    "status": "no_baseline",
+                })
+            return {"novel": out[:limit], "suppressed_recurring": 0,
+                    "baseline_available": False}
+
+        novel = []
+        suppressed = 0
+        seen = set()
+
+        for e in current:
+            fp = fingerprint(e["line"])
+            if fp in seen:
+                continue
+
+            now_rate = cur_counts[fp] / max(window_min, 1)
+            base_rate = base_counts.get(fp, 0) / max(baseline_min, 1)
+
+            if base_rate > 0 and now_rate < base_rate * ELEVATION_FACTOR:
+                suppressed += cur_counts[fp]
+                seen.add(fp)
+                continue
+
+            seen.add(fp)
+            novel.append({
+                "source": e["source"],
+                "line": e["line"][:250],
+                "occurrences_now": cur_counts[fp],
+                "occurrences_baseline": base_counts.get(fp, 0),
+                "status": "new" if base_counts.get(fp, 0) == 0 else "elevated",
+            })
+
+        novel.sort(key=lambda x: (x["status"] != "new", -x["occurrences_now"]))
+        return {
+            "novel": novel[:limit],
+            "suppressed_recurring": suppressed,
+            "baseline_available": True,
+        }
+
+  rag.py: |
+    import json
+    import os
+    import threading
+    import psycopg
+
+    PG_DSN = os.environ["PG_DSN"]
+    EMBED_MODEL = os.environ.get("EMBED_MODEL", "BAAI/bge-small-en-v1.5")
+
+    _model = None
+    _lock = threading.Lock()
+
+
+    def model():
+        global _model
+        if _model is None:
+            with _lock:
+                if _model is None:
+                    from fastembed import TextEmbedding
+                    _model = TextEmbedding(model_name=EMBED_MODEL)
+        return _model
+
+
+    def embed(text: str):
+        vec = list(model().embed([text]))[0]
+        return "[" + ",".join(f"{float(x):.6f}" for x in vec) + "]"
+
+
+    def conn():
+        return psycopg.connect(PG_DSN, connect_timeout=10)
+
+
+    def db_ready():
+        try:
+            with conn() as c, c.cursor() as cur:
+                cur.execute("SELECT count(*) FROM runbooks")
+                rb = cur.fetchone()[0]
+                cur.execute("SELECT count(*) FROM incidents")
+                inc = cur.fetchone()[0]
+            return {"ok": True, "runbooks": rb, "incidents": inc}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+
+    def seed_runbooks(entries: list) -> int:
+        rows = 0
+        with conn() as c, c.cursor() as cur:
+            for e in entries:
+                text = f"{e['title']}. {e['symptom']}"
+                cur.execute(
+                    """INSERT INTO runbooks
+                       (title, component, symptom, root_cause, remediation, embedding)
+                       VALUES (%s, %s, %s, %s, %s, %s::vector)""",
+                    (e["title"], e["component"], e["symptom"],
+                     e["root_cause"], e["remediation"], embed(text)),
+                )
+                rows += 1
+            c.commit()
+        return rows
+
+
+    def search_runbooks(query: str, k: int = 3):
+        q = embed(query)
+        with conn() as c, c.cursor() as cur:
+            cur.execute(
+                """SELECT title, component, symptom, root_cause, remediation,
+                          1 - (embedding <=> %s::vector) AS similarity
+                   FROM runbooks
+                   WHERE embedding IS NOT NULL
+                   ORDER BY embedding <=> %s::vector
+                   LIMIT %s""",
+                (q, q, k),
+            )
+            cols = [d[0] for d in cur.description]
+            return [dict(zip(cols, r)) for r in cur.fetchall()]
+
+
+    def search_incidents(query: str, k: int = 2):
+        q = embed(query)
+        with conn() as c, c.cursor() as cur:
+            cur.execute(
+                """SELECT id, occurred_at, agent_hypothesis, ground_truth,
+                          injected_fault, scored_correct,
+                          1 - (embedding <=> %s::vector) AS similarity
+                   FROM incidents
+                   WHERE embedding IS NOT NULL AND ground_truth IS NOT NULL
+                   ORDER BY embedding <=> %s::vector
+                   LIMIT %s""",
+                (q, q, k),
+            )
+            cols = [d[0] for d in cur.description]
+            return [dict(zip(cols, r)) for r in cur.fetchall()]
+
+
+    def store_incident(summary: dict, hypothesis, confidence, evidence, query_text):
+        with conn() as c, c.cursor() as cur:
+            cur.execute(
+                """INSERT INTO incidents
+                   (signal_summary, agent_hypothesis, agent_confidence,
+                    agent_evidence, embedding)
+                   VALUES (%s, %s, %s, %s, %s::vector) RETURNING id""",
+                (json.dumps(summary, default=str), hypothesis, confidence,
+                 json.dumps(evidence, default=str), embed(query_text)),
+            )
+            new_id = cur.fetchone()[0]
+            c.commit()
+        return new_id
+
+
+    def score_incident(incident_id: int, ground_truth: str,
+                       injected_fault: str, correct: bool):
+        with conn() as c, c.cursor() as cur:
+            cur.execute(
+                """UPDATE incidents
+                   SET ground_truth = %s, injected_fault = %s, scored_correct = %s
+                   WHERE id = %s""",
+                (ground_truth, injected_fault, correct, incident_id),
+            )
+            c.commit()
+
+
+    def recent_incidents(limit: int = 20):
+        with conn() as c, c.cursor() as cur:
+            cur.execute(
+                """SELECT id, occurred_at, agent_hypothesis, agent_confidence,
+                          ground_truth, injected_fault, scored_correct
+                   FROM incidents ORDER BY occurred_at DESC LIMIT %s""",
+                (limit,),
+            )
+            cols = [d[0] for d in cur.description]
+            return [dict(zip(cols, r)) for r in cur.fetchall()]
+
+
+    def scoreboard():
+        with conn() as c, c.cursor() as cur:
+            cur.execute(
+                """SELECT count(*) FILTER (WHERE scored_correct IS TRUE)  AS correct,
+                          count(*) FILTER (WHERE scored_correct IS FALSE) AS wrong,
+                          count(*) FILTER (WHERE scored_correct IS NULL)  AS unscored,
+                          avg(agent_confidence) FILTER (WHERE scored_correct IS TRUE)  AS conf_correct,
+                          avg(agent_confidence) FILTER (WHERE scored_correct IS FALSE) AS conf_wrong
+                   FROM incidents"""
+            )
+            cols = [d[0] for d in cur.description]
+            return dict(zip(cols, cur.fetchone()))
+
+  collectors.py: |
+    import os
+    import datetime as dt
+    import httpx
+    from kubernetes import client, config
+
+    import lognovelty
+
+    PROM_URL = os.environ["PROM_URL"]
+    LOKI_URL = os.environ["LOKI_URL"]
+
+    LOG_WINDOW_MIN = int(os.environ.get("LOG_WINDOW_MIN", "15"))
+    LOG_BASELINE_MIN = int(os.environ.get("LOG_BASELINE_MIN", "180"))
+
+    config.load_incluster_config()
+    core = client.CoreV1Api()
+    apps = client.AppsV1Api()
+
+    TIMEOUT = httpx.Timeout(25.0)
+
+
+    def prom_query(expr: str):
+        with httpx.Client(timeout=TIMEOUT) as c:
+            r = c.get(f"{PROM_URL}/api/v1/query", params={"query": expr})
+            r.raise_for_status()
+            data = r.json()["data"]["result"]
+        return [{"labels": i["metric"], "value": i["value"][1]} for i in data]
+
+
+    def prom_alerts():
+        now = dt.datetime.now(dt.timezone.utc)
+        with httpx.Client(timeout=TIMEOUT) as c:
+            r = c.get(f"{PROM_URL}/api/v1/alerts")
+            r.raise_for_status()
+            alerts = r.json()["data"]["alerts"]
+
+        out = []
+        for a in alerts:
+            age_min = None
+            active = a.get("activeAt")
+            if active:
+                try:
+                    ts = dt.datetime.fromisoformat(active.replace("Z", "+00:00"))
+                    age_min = int((now - ts).total_seconds() / 60)
+                except Exception:
+                    pass
+            out.append({
+                "name": a["labels"].get("alertname"),
+                "state": a["state"],
+                "severity": a["labels"].get("severity"),
+                "summary": a.get("annotations", {}).get("summary"),
+                "age_minutes": age_min,
+                "labels": {k: v for k, v in a["labels"].items()
+                           if k in ("namespace", "pod", "node", "daemonset",
+                                    "deployment", "container", "reason",
+                                    "target_name", "instance")},
+            })
+        return out
+
+
+    def _loki_range(expr: str, start, end, limit=500):
+        params = {
+            "query": expr,
+            "start": str(int(start.timestamp() * 1e9)),
+            "end": str(int(end.timestamp() * 1e9)),
+            "limit": str(limit),
+            "direction": "backward",
+        }
+        with httpx.Client(timeout=TIMEOUT) as c:
+            r = c.get(f"{LOKI_URL}/loki/api/v1/query_range", params=params)
+            r.raise_for_status()
+            result = r.json()["data"]["result"]
+
+        lines = []
+        for stream in result:
+            labels = stream["stream"]
+            src = "{}/{}".format(labels.get("namespace", "?"), labels.get("pod", "?"))
+            for ts, line in stream["values"]:
+                lines.append({"source": src, "line": line.strip()[:400]})
+        return lines
+
+
+    def loki_query(expr: str, minutes: int = 15, limit: int = 40):
+        end = dt.datetime.now(dt.timezone.utc)
+        start = end - dt.timedelta(minutes=minutes)
+        return _loki_range(expr, start, end, limit)[:limit]
+
+
+    def loki_novel(expr: str, limit: int = 12):
+        """Only lines that are new or elevated versus the preceding baseline window."""
+        now = dt.datetime.now(dt.timezone.utc)
+        cur_start = now - dt.timedelta(minutes=LOG_WINDOW_MIN)
+        base_end = cur_start
+        base_start = base_end - dt.timedelta(minutes=LOG_BASELINE_MIN)
+
+        current = _loki_range(expr, cur_start, now, limit=400)
+        baseline = _loki_range(expr, base_start, base_end, limit=1500)
+
+        return lognovelty.novel_lines(
+            current, baseline, LOG_WINDOW_MIN, LOG_BASELINE_MIN, limit
+        )
+
+
+    def node_status():
+        out = []
+        for n in core.list_node().items:
+            conds = {c.type: c.status for c in n.status.conditions}
+            out.append({
+                "name": n.metadata.name,
+                "ready": conds.get("Ready"),
+                "problems": [k for k, v in conds.items()
+                             if k != "Ready" and v not in ("False",)],
+                "labels": {k: v for k, v in (n.metadata.labels or {}).items()
+                           if k.startswith("lab.webkaya.com/")},
+                "unschedulable": bool(n.spec.unschedulable),
+                "taints": [f"{t.key}={t.value}:{t.effect}" for t in (n.spec.taints or [])],
+            })
+        return out
+
+
+    def unhealthy_pods():
+        now = dt.datetime.now(dt.timezone.utc)
+        out = []
+
+        for p in core.list_pod_for_all_namespaces().items:
+            phase = p.status.phase
+            statuses = p.status.container_statuses or []
+            restarts = sum(cs.restart_count for cs in statuses)
+            not_ready = [cs.name for cs in statuses if not cs.ready]
+
+            recent_restart = False
+            last_exit = []
+            for cs in statuses:
+                term = cs.last_state.terminated if cs.last_state else None
+                if not term:
+                    continue
+                last_exit.append(
+                    f"{cs.name}: previously {term.reason} (exit {term.exit_code})"
+                )
+                if term.finished_at and (now - term.finished_at) < dt.timedelta(minutes=30):
+                    recent_restart = True
+
+            if phase in ("Running", "Succeeded") and not not_ready and not recent_restart:
+                continue
+
+            waiting = []
+            for cs in statuses:
+                st = cs.state
+                if st and st.waiting and st.waiting.reason:
+                    waiting.append(f"{cs.name}: {st.waiting.reason}")
+                if st and st.terminated and st.terminated.reason:
+                    waiting.append(
+                        f"{cs.name}: terminated {st.terminated.reason} "
+                        f"(exit {st.terminated.exit_code})"
+                    )
+
+            out.append({
+                "namespace": p.metadata.namespace,
+                "pod": p.metadata.name,
+                "node": p.spec.node_name,
+                "phase": phase,
+                "restarts_lifetime": restarts,
+                "restarted_recently": recent_restart,
+                "notReady": not_ready,
+                "reasons": waiting + last_exit,
+            })
+
+        return out
+
+
+    def recent_events(minutes: int = 30, limit: int = 30):
+        cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=minutes)
+        out = []
+        for e in core.list_event_for_all_namespaces().items:
+            if e.type == "Normal":
+                continue
+            ts = e.last_timestamp or e.event_time
+            if ts and ts < cutoff:
+                continue
+            out.append({
+                "namespace": e.metadata.namespace,
+                "object": f"{e.involved_object.kind}/{e.involved_object.name}",
+                "reason": e.reason,
+                "message": (e.message or "")[:220],
+                "count": e.count,
+            })
+        out.sort(key=lambda x: x.get("count") or 0, reverse=True)
+        return out[:limit]
+
+
+    def collect_all():
+        signals = {}
+        for name, fn in [
+            ("firing_alerts", prom_alerts),
+            ("nodes", node_status),
+            ("unhealthy_pods", unhealthy_pods),
+            ("recent_warning_events", recent_events),
+        ]:
+            try:
+                signals[name] = fn()
+            except Exception as exc:
+                signals[name] = {"collector_error": str(exc)}
+
+        metrics = {
+            "node_cpu_saturation": 'node_load1 / count(node_cpu_seconds_total{mode="idle"}) by (instance)',
+            "node_mem_available_pct": '100 * node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes',
+            "node_disk_used_pct": '100 - (100 * node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"})',
+            "probe_success": "probe_success",
+            "probe_latency_ms": "probe_duration_seconds * 1000",
+            "gpu_util": "DCGM_FI_DEV_GPU_UTIL",
+            "gpu_mem_used_mib": "DCGM_FI_DEV_FB_USED",
+            "gpu_power_w": "DCGM_FI_DEV_POWER_USAGE",
+            "vllm_requests_waiting": "vllm:num_requests_waiting",
+            "vllm_requests_running": "vllm:num_requests_running",
+        }
+        signals["metrics"] = {}
+        for name, expr in metrics.items():
+            try:
+                signals["metrics"][name] = prom_query(expr)
+            except Exception as exc:
+                signals["metrics"][name] = {"collector_error": str(exc)}
+
+        logs = {
+            "errors_all_namespaces": '{namespace=~".+"} |~ "(?i)(error|fatal|panic|refused|timeout|failed)"',
+            "kube_system": '{namespace="kube-system"} |~ "(?i)(error|warn)"',
+        }
+        signals["logs_novel_only"] = {}
+        for name, expr in logs.items():
+            try:
+                signals["logs_novel_only"][name] = loki_novel(expr)
+            except Exception as exc:
+                signals["logs_novel_only"][name] = {"collector_error": str(exc)}
+
+        return signals
+
+  agent.py: |
+    import json
+    import os
+    import httpx
+    from fastapi import FastAPI, Body
+    from pydantic import BaseModel, Field
+    from typing import List, Optional
+
+    import collectors
+    import rag
+
+    VLLM_URL = os.environ["VLLM_URL"]
+    VLLM_API_KEY = os.environ["VLLM_API_KEY"]
+    MODEL_NAME = os.environ["MODEL_NAME"]
+
+    MAX_MODEL_LEN = int(os.environ.get("MAX_MODEL_LEN", "8192"))
+    RESPONSE_TOKENS = int(os.environ.get("RESPONSE_TOKENS", "900"))
+    PROMPT_CHAR_BUDGET = (MAX_MODEL_LEN - RESPONSE_TOKENS - 900) * 4
+
+    app = FastAPI(title="SRE agent", version="2.1")
+
+
+    class Diagnosis(BaseModel):
+        hypothesis: str
+        confidence: float = Field(ge=0.0, le=1.0)
+        evidence: List[str]
+        affected_components: List[str]
+        signals_that_did_not_move: List[str] = []
+        proposed_remediation: str
+        requires_human_approval: bool = True
+
+
+    class DiagnoseResponse(BaseModel):
+        healthy: bool
+        incident_id: Optional[int] = None
+        diagnosis: Optional[Diagnosis] = None
+        retrieved_runbooks: List[str] = []
+        raw_model_output: Optional[str] = None
+        error: Optional[str] = None
+        signal_summary: dict
+
+
+    SYSTEM_PROMPT = """You are an SRE diagnosing a Kubernetes cluster.
+
+    Cluster topology:
+    - 1 control plane: t3.large in AWS us-east-1b, also runs Prometheus, Grafana, Loki,
+      Alertmanager, pgvector and this agent. Only 2 vCPU, so it saturates easily.
+    - 2 GPU workers: g5.xlarge (NVIDIA A10G) in us-east-1f, running vLLM and NCCL jobs
+    - 1 on-prem worker: Ubuntu VM in London, over a WireGuard tunnel (~82ms RTT, 30 Mbit/s)
+    - CNI is Cilium in VXLAN mode, kube-proxy replaced by eBPF, pod route MTU 1370
+    - Node names starting ip-172-31- are AWS; vmw-worker-1 is on-prem
+
+    You may be given runbooks from this cluster's own history. They are retrieved by
+    similarity and may be irrelevant. Use one only if its symptom genuinely matches what
+    you observe, and say which one. Do not force a match.
+
+    Diagnose the single most likely root cause from the signal snapshot.
+
+    Rules:
+    - Cite specific evidence: name the metric, log line, or event you relied on.
+    - State which signals you expected to move but did not. That is how you separate a
+      network fault from a CPU fault from an application fault.
+    - Prefer one root cause explaining several symptoms over several unrelated ones.
+    - logs_novel_only already excludes lines that recur at a steady background rate.
+      status "new" means unseen in the baseline window; "elevated" means the rate rose
+      sharply. Both are evidence. suppressed_recurring counts lines deliberately hidden
+      as normal noise; do not treat that count as a symptom.
+    - Do not assert a causal link between two signals unless the evidence supports the
+      direction. High CPU can cause request latency; latency logs alone do not prove a
+      component is broken.
+    - restarts_lifetime spans a pod's whole history and is often stale. Only
+      restarted_recently indicates a current problem.
+    - Alerts carry age_minutes. An alert firing for hours at low severity is usually
+      chronic, not the cause of something that started minutes ago. An alert naming a
+      pod absent from unhealthy_pods describes a resolved incident.
+    - The Watchdog alert always fires by design. It is never a problem.
+    - Confidence must be calibrated. Reserve above 0.8 for cases where a single piece of
+      evidence directly names the failing component. Use 0.4-0.7 when inferring from
+      correlated symptoms. Below 0.4 when signals are ambiguous.
+    - If the cluster is healthy, say so plainly. Do not invent a problem.
+    - Never propose a destructive action without flagging it for human approval.
+
+    Respond with ONLY a JSON object, no markdown fences:
+    {
+      "healthy": boolean,
+      "hypothesis": "string",
+      "confidence": 0.0 to 1.0,
+      "evidence": ["specific metric, log, or event"],
+      "affected_components": ["string"],
+      "signals_that_did_not_move": ["string"],
+      "proposed_remediation": "string",
+      "requires_human_approval": boolean
+    }"""
+
+
+    def trim_signals(signals: dict) -> dict:
+        s = json.loads(json.dumps(signals, default=str))
+
+        ev = s.get("recent_warning_events")
+        if isinstance(ev, list):
+            s["recent_warning_events"] = ev[:8]
+
+        keep_labels = ("instance", "node", "pod", "target_name", "gpu", "device")
+        for name, series in list(s.get("metrics", {}).items()):
+            if not isinstance(series, list):
+                continue
+            for item in series:
+                item["labels"] = {k: v for k, v in item.get("labels", {}).items()
+                                  if k in keep_labels}
+        return s
+
+
+    def retrieval_query(signals: dict) -> str:
+        parts = []
+
+        alerts = signals.get("firing_alerts")
+        if isinstance(alerts, list):
+            for a in alerts:
+                if a.get("name") == "Watchdog":
+                    continue
+                parts.append(f"alert {a.get('name')}: {a.get('summary')}")
+
+        pods = signals.get("unhealthy_pods")
+        if isinstance(pods, list):
+            for p in pods[:5]:
+                parts.append(
+                    f"pod {p.get('namespace')}/{p.get('pod')} phase {p.get('phase')} "
+                    f"{' '.join(p.get('reasons') or [])}"
+                )
+
+        nodes = signals.get("nodes")
+        if isinstance(nodes, list):
+            for n in nodes:
+                if n.get("ready") != "True":
+                    parts.append(f"node {n.get('name')} not ready {n.get('problems')}")
+
+        ev = signals.get("recent_warning_events")
+        if isinstance(ev, list):
+            for e in ev[:5]:
+                parts.append(f"event {e.get('reason')} on {e.get('object')}: {e.get('message')}")
+
+        for key, block in (signals.get("logs_novel_only") or {}).items():
+            if isinstance(block, dict):
+                for entry in (block.get("novel") or [])[:5]:
+                    parts.append(entry.get("line", ""))
+
+        if not parts:
+            parts.append("cluster appears healthy, no alerts or unhealthy pods")
+
+        return " | ".join(parts)[:2000]
+
+
+    def build_context(query: str):
+        books, past = [], []
+        try:
+            books = rag.search_runbooks(query, k=3)
+        except Exception:
+            pass
+        try:
+            past = rag.search_incidents(query, k=2)
+        except Exception:
+            pass
+
+        if not books and not past:
+            return "", []
+
+        lines, titles = [], []
+        if books:
+            lines.append("Runbooks from this cluster's history (may be irrelevant):")
+            for b in books:
+                titles.append(f"{b['title']} ({b['similarity']:.2f})")
+                lines.append(
+                    f"- {b['title']} [{b['component']}, similarity {b['similarity']:.2f}]\n"
+                    f"  symptom: {b['symptom'][:300]}\n"
+                    f"  root cause: {b['root_cause'][:300]}\n"
+                    f"  fix: {b['remediation'][:250]}"
+                )
+        if past:
+            lines.append("\nPast diagnosed incidents:")
+            for p in past:
+                lines.append(
+                    f"- #{p['id']} hypothesis: {str(p['agent_hypothesis'])[:180]}\n"
+                    f"  actual: {str(p['ground_truth'])[:180]} "
+                    f"(correct: {p['scored_correct']})"
+                )
+        return "\n".join(lines), titles
+
+
+    def call_llm(signals: dict, question, context: str) -> str:
+        blob = json.dumps(trim_signals(signals), indent=1, default=str)
+        budget = PROMPT_CHAR_BUDGET - len(context)
+        if len(blob) > budget:
+            blob = blob[:budget] + "\n... (snapshot truncated)"
+
+        user = f"Signal snapshot:\n\n{blob}"
+        if context:
+            user += f"\n\n---\n{context}"
+        if question:
+            user += f"\n\nOperator question: {question}"
+
+        payload = {
+            "model": MODEL_NAME,
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": user},
+            ],
+            "max_tokens": RESPONSE_TOKENS,
+            "temperature": 0.2,
+            "response_format": {"type": "json_object"},
+        }
+        with httpx.Client(timeout=httpx.Timeout(180.0)) as c:
+            r = c.post(
+                f"{VLLM_URL}/v1/chat/completions",
+                headers={"Authorization": f"Bearer {VLLM_API_KEY}"},
+                json=payload,
+            )
+            if r.status_code >= 400:
+                raise RuntimeError(f"vLLM {r.status_code}: {r.text[:600]}")
+            return r.json()["choices"][0]["message"]["content"]
+
+
+    def summarise(signals: dict) -> dict:
+        alerts = signals.get("firing_alerts", [])
+        pods = signals.get("unhealthy_pods", [])
+        events = signals.get("recent_warning_events", [])
+        nodes = signals.get("nodes", [])
+        novel = 0
+        for block in (signals.get("logs_novel_only") or {}).values():
+            if isinstance(block, dict):
+                novel += len(block.get("novel") or [])
+        return {
+            "firing_alerts": len(alerts) if isinstance(alerts, list) else "error",
+            "unhealthy_pods": len(pods) if isinstance(pods, list) else "error",
+            "warning_events": len(events) if isinstance(events, list) else "error",
+            "novel_log_patterns": novel,
+            "nodes_not_ready": [n["name"] for n in nodes if n.get("ready") != "True"]
+                               if isinstance(nodes, list) else "error",
+        }
+
+
+    @app.get("/healthz")
+    def healthz():
+        return {"status": "ok"}
+
+
+    @app.get("/readyz")
+    def readyz():
+        return {"db": rag.db_ready()}
+
+
+    @app.get("/signals")
+    def signals():
+        return collectors.collect_all()
+
+
+    @app.get("/logs/novel")
+    def logs_novel(minutes: int = 15):
+        """Inspect the novelty filter on its own."""
+        return collectors.collect_all().get("logs_novel_only")
+
+
+    @app.get("/signals/size")
+    def signals_size():
+        s = collectors.collect_all()
+        return {
+            "raw_chars": len(json.dumps(s, default=str)),
+            "trimmed_chars": len(json.dumps(trim_signals(s), indent=1, default=str)),
+            "char_budget": PROMPT_CHAR_BUDGET,
+            "retrieval_query": retrieval_query(s)[:400],
+        }
+
+
+    @app.post("/runbooks/seed")
+    def runbooks_seed(entries: list = Body(...)):
+        return {"inserted": rag.seed_runbooks(entries)}
+
+
+    @app.get("/runbooks/search")
+    def runbooks_search(q: str, k: int = 3):
+        return rag.search_runbooks(q, k)
+
+
+    @app.get("/incidents")
+    def incidents(limit: int = 20):
+        return rag.recent_incidents(limit)
+
+
+    @app.get("/incidents/scoreboard")
+    def incidents_scoreboard():
+        return rag.scoreboard()
+
+
+    @app.patch("/incidents/{incident_id}")
+    def incidents_score(incident_id: int, ground_truth: str,
+                        injected_fault: str = "", correct: bool = False):
+        rag.score_incident(incident_id, ground_truth, injected_fault, correct)
+        return {"scored": incident_id}
+
+
+    @app.post("/diagnose", response_model=DiagnoseResponse)
+    def diagnose(question: Optional[str] = None, store: bool = True):
+        signals = collectors.collect_all()
+        summary = summarise(signals)
+        query = retrieval_query(signals)
+        context, titles = build_context(query)
+
+        try:
+            raw = call_llm(signals, question, context)
+        except Exception as exc:
+            return DiagnoseResponse(
+                healthy=False, error=str(exc),
+                retrieved_runbooks=titles, signal_summary=summary,
+            )
+
+        cleaned = raw.strip()
+        for fence in ("```json", "```"):
+            if cleaned.startswith(fence):
+                cleaned = cleaned[len(fence):]
+        if cleaned.endswith("```"):
+            cleaned = cleaned[:-3]
+        cleaned = cleaned.strip()
+
+        try:
+            parsed = json.loads(cleaned)
+            healthy = bool(parsed.pop("healthy", False))
+            diag = Diagnosis(**parsed)
+        except Exception as exc:
+            return DiagnoseResponse(
+                healthy=False, raw_model_output=raw,
+                error=f"schema validation failed: {exc}",
+                retrieved_runbooks=titles, signal_summary=summary,
+            )
+
+        incident_id = None
+        if store:
+            try:
+                incident_id = rag.store_incident(
+                    summary, diag.hypothesis, diag.confidence, diag.evidence, query
+                )
+            except Exception:
+                pass
+
+        return DiagnoseResponse(
+            healthy=healthy, incident_id=incident_id, diagnosis=diag,
+            retrieved_runbooks=titles, signal_summary=summary,
+        )
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sre-agent
+  namespace: default
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: {app: sre-agent}
+  template:
+    metadata:
+      labels: {app: sre-agent}
+    spec:
+      serviceAccountName: sre-agent
+      enableServiceLinks: false
+      nodeSelector:
+        kubernetes.io/hostname: ip-172-31-27-239.ec2.internal
+      containers:
+        - name: agent
+          image: python:3.12-slim
+          workingDir: /app
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -e
+              pip install --no-cache-dir -q -r /code/requirements.txt
+              cp /code/*.py /app/
+              python -c "import ast; [ast.parse(open(f).read()) for f in ('collectors.py','agent.py','rag.py','lognovelty.py')]; print('syntax OK')"
+              exec uvicorn agent:app --host 0.0.0.0 --port 8080
+          env:
+            - name: PROM_URL
+              value: http://kps-kube-prometheus-stack-prometheus.monitoring.svc:9090
+            - name: LOKI_URL
+              value: http://loki.monitoring.svc:3100
+            - name: VLLM_URL
+              value: http://vllm.default.svc:8000
+            - name: MODEL_NAME
+              value: Qwen/Qwen2.5-7B-Instruct
+            - name: MAX_MODEL_LEN
+              value: "8192"
+            - name: RESPONSE_TOKENS
+              value: "900"
+            - name: LOG_WINDOW_MIN
+              value: "15"
+            - name: LOG_BASELINE_MIN
+              value: "180"
+            - name: EMBED_MODEL
+              value: BAAI/bge-small-en-v1.5
+            - name: FASTEMBED_CACHE_PATH
+              value: /cache/fastembed
+            - name: HF_HOME
+              value: /cache/hf
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef: {name: pgvector-auth, key: POSTGRES_PASSWORD}
+            - name: PG_DSN
+              value: postgresql://sre@pgvector.default.svc:5432/srelab
+            - name: VLLM_API_KEY
+              valueFrom:
+                secretKeyRef: {name: vllm-api-key, key: key}
+          ports:
+            - containerPort: 8080
+          resources:
+            requests: {cpu: 100m, memory: 512Mi}
+            limits: {memory: 1536Mi}
+          volumeMounts:
+            - {name: code, mountPath: /code}
+            - {name: app, mountPath: /app}
+            - {name: cache, mountPath: /cache}
+          readinessProbe:
+            httpGet: {path: /healthz, port: 8080}
+            initialDelaySeconds: 45
+            periodSeconds: 10
+            failureThreshold: 60
+      volumes:
+        - name: code
+          configMap: {name: sre-agent-code}
+        - name: app
+          emptyDir: {}
+        - name: cache
+          persistentVolumeClaim: {claimName: sre-agent-cache}

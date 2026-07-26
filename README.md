@@ -4,21 +4,28 @@ A four-node Kubernetes cluster spanning AWS and an on-premises VM in London, ins
 end to end, with an LLM agent that reads its telemetry and produces structured diagnoses —
 and an evaluation harness that scores whether those diagnoses are correct.
 
-The cluster is not the point. The cluster is the **subject under test**: a system with
-enough real complexity to produce genuine failures, enough instrumentation to observe
-them, and enough tooling to inject them deliberately.
+**The cluster is not the point. The cluster is the subject under test:** a system with
+enough real complexity to produce genuine failures, enough instrumentation to observe them,
+and enough tooling to inject them deliberately.
+
+Twenty-one scored diagnoses and four controlled ablations later, the headline result is
+counterintuitive:
+
+> **Doubling model size (7B → 14B) did not improve diagnostic accuracy. Fixing the signal
+> set did.**
+
+Full analysis in [`docs/eval-results.md`](docs/eval-results.md).
 
 ---
 
 ## Contents
 
-- [Why this exists](#why-this-exists)
+- [Findings](#findings)
 - [Architecture](#architecture)
 - [Component inventory](#component-inventory)
 - [Design decisions](#design-decisions)
 - [The agent](#the-agent)
-- [Evaluation methodology](#evaluation-methodology)
-- [Results so far](#results-so-far)
+- [Evaluation method](#evaluation-method)
 - [Repository layout](#repository-layout)
 - [Reproducing this](#reproducing-this)
 - [Known limitations](#known-limitations)
@@ -26,37 +33,111 @@ them, and enough tooling to inject them deliberately.
 
 ---
 
-## Why this exists
+## Findings
 
-Most "AI for operations" demonstrations run against synthetic incidents in a clean
-environment, and stop when the model produces a plausible-sounding answer. Plausibility is
-not correctness, and a clean environment does not contain the thing that makes real
-diagnosis hard: **signals that are always noisy, alerts that lag reality, and symptoms
-that look like causes.**
+Four ablations, one variable each. Three changed the outcome; the model-size one did not.
 
-This project takes the opposite approach. The cluster is deliberately heterogeneous —
-different hardware, different operating systems, an 82ms WAN link in the critical path —
-so that failures are messy in the way production failures are messy. Every diagnosis the
-agent produces is stored and scored against known ground truth.
+### 1. Rate-based log anomaly detection fails on clusters with downtime
 
-Three questions the setup is designed to answer:
+Every early diagnosis blamed etcd. The log novelty filter compared **rates**:
 
-1. Can a small locally-hosted model correctly diagnose faults from real cluster telemetry?
-2. Does retrieval over a cluster's own incident history improve accuracy, or just
-   confidence?
-3. Is a model's self-reported confidence calibrated enough to route low-confidence
-   diagnoses to a human?
+```
+current   30 occurrences / 15 min  = 2.00 /min
+baseline  79 occurrences / 180 min = 0.44 /min
+ratio                                4.5×  → flagged "elevated"
+```
 
-None are answered yet. The infrastructure to answer them is complete.
+A line seen 79 times in the baseline window is not novel. Its baseline *rate* was low only
+because the cluster was stopped for part of those 180 minutes. **Downtime deflates the
+denominator, and permanent background noise gets promoted to a signal.** The model then
+anchors on it, because log lines are vivid and specific where metrics are not.
+
+An absolute occurrence floor alongside the rate test fixed it. Verified across four runs of
+an identical fault.
+
+### 2. Agent detection is bounded by alert coverage, not by available data
+
+Identical fault, identical telemetry, one difference:
+
+| Configuration | Probe value | Result |
+|---|---|---|
+| no matching alert | 606 ms (5 ms baseline) | **healthy, confidence 1.0** |
+| `VllmLatencyHigh` defined | 606 ms | **correct diagnosis** |
+
+A 120× degradation was sitting in the prompt and read as healthy. Two compounding causes:
+`probe_success = 1` so the model called it "successful", and it has **no baseline for that
+metric** so 606 ms is uninterpretable.
+
+The agent adds reasoning on top of alerts. It does not detect beyond them.
+
+### 3. Retrieval over an agent's own diagnoses causes hypothesis reuse
+
+| Configuration | Healthy cluster | 200 ms fault |
+|---|---|---|
+| incident feedback on | "on-prem worker has a high latency tunnel…" | **byte-identical string** |
+| incident feedback off | "control plane node is CPU saturated…" | "Increased tunnel latency…" |
+
+With feedback on, a healthy cluster and a faulted one produced the same hypothesis. On the
+healthy run it cited `probe_latency_ms 80.577163` as evidence of "high latency" — **80 ms is
+the documented baseline.** It reached for a remembered conclusion and then found a number to
+attach.
+
+Filtering to only *correct* prior diagnoses does not help; it makes the recycled text more
+plausible and harder to spot. **The failure is invisible in any single run** — it requires
+comparing a faulted run against a control.
+
+### 4. The agent cannot detect that it is itself impaired
+
+Injecting 2 s latency into pgvector pushed connections past their timeout. Retrieval and
+incident storage both failed silently — both are wrapped in bare `except: pass`:
+
+```
+incident_id : None          ← storage failed
+retrieved runbooks:         ← empty, retrieval failed
+healthy     : True
+confidence  : 1.0
+```
+
+Its own dependency was unavailable, two subsystems silently no-oped, and it reported perfect
+health at maximum confidence.
+
+### 5. Confidence is not calibrated
+
+```
+Mean confidence when wrong    0.75 - 0.80
+Mean confidence when correct  0.70 - 0.80
+```
+
+They overlap completely, and twice the model returned **1.0 while missing an active fault**.
+Self-reported confidence cannot be used to route diagnoses to a human.
+
+### 6. Model size did not matter; signal completeness did
+
+The 14B produced false positives on a quiet cluster in both configurations tested and
+inherited every failure mode of the 7B.
+
+Meanwhile a real 50× service degradation was diagnosed by a human in three minutes using
+**one metric the agent was not given**:
+
+```
+probe_http_duration_seconds{phase="resolve"}     247.2 ms
+probe_http_duration_seconds{phase="connect"}       0.8 ms
+probe_http_duration_seconds{phase="processing"}    1.6 ms
+```
+
+Both CoreDNS replicas had been rescheduled onto the London node. The agent collects only
+`probe_duration_seconds`, the total.
 
 ---
 
 ## Architecture
 
+![Architecture](images/architecture.png)
+
 ```
                     Internet
                        │
-              GoDaddy DNS (4 A records)
+              GoDaddy DNS (5 A records)
                        │
               Elastic IP 35.173.99.149
                        │
@@ -64,14 +145,14 @@ None are answered yet. The infrastructure to answer them is complete.
     │  AWS us-east-1  ·  VPC 172.31.0.0/16                    │
     │                                                          │
     │  ┌─ us-east-1b ──────────┐   ┌─ us-east-1f ──────────┐  │
-    │  │ control plane          │   │ GPU worker × 2         │  │
+    │  │ control plane          │   │ GPU workers × 2        │  │
     │  │ t3.large, 2 vCPU/8 GB  │   │ g5.xlarge, A10G 23 GB  │  │
     │  │                        │   │                        │  │
-    │  │ etcd, apiserver        │   │ vLLM (Qwen2.5-7B)      │  │
-    │  │ Prometheus, Loki       │   │ 232 GB instance store  │  │
-    │  │ Tempo, Grafana         │   │ DCGM, device plugin    │  │
-    │  │ pgvector, SRE agent    │   │                        │  │
-    │  │ Cilium Gateway         │   │  ←── NCCL over TCP ──→ │  │
+    │  │ etcd, apiserver        │   │ Ray head + worker      │  │
+    │  │ Prometheus, Loki       │   │ vLLM Qwen2.5-14B       │  │
+    │  │ Tempo, Grafana         │   │   pipeline-parallel    │  │
+    │  │ pgvector, SRE agent    │   │ 13.79 GiB per GPU      │  │
+    │  │ Cilium Gateway         │   │ Langfuse (GPU2, CPU)   │  │
     │  └────────────────────────┘   └────────────────────────┘  │
     └────────────────────┬─────────────────────────────────────┘
                          │
@@ -84,17 +165,17 @@ None are answered yet. The infrastructure to answer them is complete.
     └───────────────────────────────────────────────────────────┘
 ```
 
-**Network layers, top to bottom:**
+**Network layers:**
 
 | Layer | Detail |
 |---|---|
-| Public | Elastic IP, HTTPS via Cilium Gateway API, Let's Encrypt certificates |
+| Public | Elastic IP, HTTPS via Cilium Gateway API, Let's Encrypt |
 | VPC | `172.31.0.0/16`, self-referencing security group, S3 gateway endpoint |
 | Tunnel | WireGuard `10.88.0.0/24`, home side initiates, `PersistentKeepalive 25` |
 | Overlay | Cilium VXLAN, pod CIDR `10.244.0.0/16`, **pod route MTU 1370** |
 | Service | `10.96.0.0/12`, kube-proxy replaced by eBPF |
 
-The MTU chain is worth stating explicitly, because it constrains everything above it:
+The MTU chain constrains everything above it:
 
 ```
 1500  internet path MTU
@@ -104,8 +185,7 @@ The MTU chain is worth stating explicitly, because it constrains everything abov
 ```
 
 Cilium's MTU is a single cluster-wide value, so the WAN link sets the MTU for GPU-to-GPU
-traffic inside the VPC too. That is a real cost of the hybrid design, quantified rather
-than hidden.
+traffic inside the VPC too. A real cost of the hybrid design, quantified rather than hidden.
 
 ---
 
@@ -113,15 +193,15 @@ than hidden.
 
 ### Infrastructure
 
-| Component | Version / spec | Notes |
-|---|---|---|
-| Kubernetes | 1.34.9, kubeadm | single control plane |
-| Cilium | 1.19.6 | VXLAN, eBPF kube-proxy replacement, Hubble, Gateway API |
-| Container runtime | containerd 2.2.x | systemd cgroup driver |
-| Control plane | t3.large, Amazon Linux 2023 | 2 vCPU / 8 GB |
-| GPU workers | 2 × g5.xlarge, AL2023 | NVIDIA A10G 23 GB, driver 595.71.05, CUDA 13.2 |
-| On-prem worker | Ubuntu 24.04 LTS | VMware, joined over WireGuard |
-| Storage | local-path-provisioner | node-local PVCs |
+| Component | Version / spec |
+|---|---|
+| Kubernetes | 1.34.9, kubeadm, single control plane |
+| Cilium | 1.19.6 — VXLAN, eBPF kube-proxy replacement, Hubble, Gateway API |
+| Container runtime | containerd 2.2.x, systemd cgroup driver |
+| Control plane | t3.large, Amazon Linux 2023, 2 vCPU / 8 GB |
+| GPU workers | 2 × g5.xlarge, A10G 23 GB, driver 595.71.05, CUDA 13.2 |
+| On-prem worker | Ubuntu 24.04 LTS, VMware, joined over WireGuard |
+| Storage | local-path-provisioner, node-local PVCs |
 
 ### Observability
 
@@ -129,121 +209,103 @@ than hidden.
 |---|---|---|
 | Prometheus | metrics | 7 d / 8 GB |
 | Loki | logs | 7 d / 20 GB |
-| Tempo | traces | 7 d / 10 GB |
-| Grafana Alloy | log collection (DaemonSet) | — |
-| Grafana | visualisation, three datasources | — |
-| Alertmanager | alert routing | — |
+| Tempo | traces, OTLP 4317/4318, API 3200 | 7 d / 10 GB |
+| Grafana Alloy | log collection, DaemonSet | — |
+| Grafana | three datasources, trace-to-logs | — |
 | blackbox-exporter | ICMP, TCP and HTTP probes | — |
 | dcgm-exporter | GPU telemetry | — |
+| Langfuse | LLM tracing, prompt versioning | — |
 
-> Promtail is **not** used. It reached end of life in March 2026; Grafana Alloy replaces
-> it.
+> Promtail is **not** used — end of life March 2026. Grafana Alloy replaces it.
 
 ### AI/ML
 
 | Component | Detail |
 |---|---|
-| vLLM | 0.26.0, Qwen2.5-7B-Instruct, bfloat16, 8192 context |
-| MPI Operator | Kubeflow v2beta1, for NCCL benchmarking |
-| NVIDIA device plugin | GPU resource advertisement |
-| pgvector | PostgreSQL 17 + `vector`, 384-dim embeddings |
-| fastembed | `BAAI/bge-small-en-v1.5`, CPU inference |
+| vLLM | 0.26.0, Qwen2.5-14B-Instruct, bf16, 8192 context |
+| Parallelism | pipeline-parallel-size 2, Ray 2.40.0, 27.6 GiB across 2 GPUs |
+| MPI Operator | Kubeflow v2beta1, NCCL benchmarking |
+| pgvector | PostgreSQL 17 + `vector`, 384-dim |
+| fastembed | `BAAI/bge-small-en-v1.5`, CPU |
 
 ### Chaos and ingress
 
 | Component | Detail |
 |---|---|
 | Chaos Mesh | containerd runtime, DNS server enabled |
-| `tc netem` | host-level fault injection on `wg0` |
-| Cilium Gateway API | 5 listeners, LB-IPAM addressing |
-| cert-manager | Let's Encrypt HTTP-01 via `gatewayHTTPRoute` solver |
+| `tc netem` | host-level injection on `wg0` |
+| Cilium Gateway API | 6 listeners, LB-IPAM addressing |
+| cert-manager | Let's Encrypt HTTP-01 via `gatewayHTTPRoute` |
 
 ---
 
 ## Design decisions
 
-Each of these rules out an obvious alternative. The reasoning matters more than the
-choice.
+Each rules out an obvious alternative. The reasoning matters more than the choice.
 
-### Cilium, not Flannel
+**Cilium, not Flannel.** Flannel would have been simpler. Hubble flow observability is a
+primary signal source for the agent; Flannel provides nothing to observe. eBPF kube-proxy
+replacement and Gateway API came as consequences.
 
-Flannel would have worked and been simpler. Cilium was chosen because **Hubble flow
-observability is a primary signal source for the agent** — Flannel provides nothing to
-observe. The eBPF kube-proxy replacement and Gateway API implementation came as a
-consequence, not a goal.
+**WireGuard, not AWS Site-to-Site VPN.** $0 versus ~$36/month, no home router config, works
+behind double NAT, one port to open. The home side initiates, so a rotating residential IP
+never breaks the cluster.
 
-### WireGuard, not AWS Site-to-Site VPN
+**Pipeline parallelism, not tensor parallelism.** TP needs an all-reduce per layer — ~64
+collectives per token. At the measured 0.44–0.58 GB/s and 257 µs latency that caps
+throughput around 1–5 tokens/s. PP sends one ~10 KB tensor per token instead. **The NCCL
+benchmark is what ruled TP out.**
 
-$0 versus ~$36/month, no home router configuration, works behind double NAT, one port to
-open, and `wg show` beats CloudWatch archaeology. The home side initiates the connection,
-so a rotating residential IP never breaks the cluster.
+**No KubeRay.** The `vllm/vllm-openai` image ships no Ray, so `pip install` is required
+either way. KubeRay also generates its own `ray start` and expects to own the entrypoint,
+which conflicts with launching vLLM in the same container.
 
-### No EFA, and that is fine
-
-`g5.xlarge` does not support EFA, so inter-node NCCL runs over TCP sockets at 0.44–0.58
-GB/s. For a lab whose purpose is fault injection this is arguably **better**: TCP transport
-is far more sensitive to the latency and loss being injected than an RDMA fabric that
-papers over jitter.
-
-### S3, not MinIO, for model weights
-
-Instance-store NVMe is wiped on every stop/start. MinIO backed by it would lose the model
-repository on a routine event. S3 with a gateway endpoint is durable and costs nothing in
-transfer — measured at 15 GB restored in 85 seconds. Instance store is used as a **cache**,
+**S3, not MinIO, for model weights.** Instance-store NVMe is wiped on every stop/start.
+Measured 41.7 GiB restored in 4m28s via the gateway endpoint. Instance store is a **cache**,
 never a store.
 
-### In-cluster Postgres, not hosted Supabase
+**In-cluster Postgres, not hosted Supabase.** For a lab whose purpose is fault injection, a
+managed service is a component you cannot break.
 
-For a lab whose purpose is fault injection, a managed external service is a component you
-**cannot break**. In-cluster pgvector adds a real failure domain: connection exhaustion,
-disk pressure, an unbound PVC, an OOMKill mid-query.
+**CPU embeddings, not the idle GPU.** The device plugin allocates whole GPUs; an embedding
+server would block multi-node NCCL work.
 
-### CPU embeddings, not the idle GPU
+**Fixed signal set, not a tool-calling loop.** Deterministic enough to evaluate — the same
+snapshot produces a comparable answer, which matters when the point is scoring.
 
-The device plugin allocates whole GPUs, so an embedding server on the second A10G would
-block every multi-node NCCL test. `fastembed` runs on CPU inside the agent pod — no extra
-service, no network hop, no GPU contention.
+**Langfuse SDK v2, not v3.** v3 registers its own OpenTelemetry `TracerProvider` and would
+fight the agent's Tempo exporter. Clean split: Tempo for infrastructure tracing, Langfuse
+for LLM tracing.
 
-### Fixed signal set, not a tool-calling loop
-
-The agent collects a predetermined set of signals and produces one diagnosis. It does not
-iterate with tools. This is deterministic enough to evaluate — the same snapshot produces a
-comparable answer every time — which matters when the point is scoring. Tool-calling is a
-later step, justified only if single-snapshot diagnosis plateaus.
-
-### No service mesh
-
-Cilium's service mesh was considered and rejected. mTLS adds nothing when WireGuard already
-encrypts the WAN link and intra-VPC traffic is private. L7 traffic management is meaningful
-with dozens of services; this cluster has four. Gateway API was enabled for ingress, which
-is a different concern.
+**No service mesh.** mTLS adds nothing when WireGuard already encrypts the WAN link. L7
+traffic management is meaningful with dozens of services; this cluster has five.
 
 ---
 
 ## The agent
 
-A FastAPI service with a **read-only cluster-wide ServiceAccount** — no `create`, `update`,
+FastAPI service with a **read-only cluster-wide ServiceAccount** — no `create`, `update`,
 `delete` or `patch` on anything. It physically cannot act on the remediations it proposes.
-
-### The diagnosis path
 
 ```
 POST /diagnose
   │
   ├─ 1. COLLECT
-  │     Prometheus  → 10 PromQL queries + firing alerts with age
-  │     Loki        → 4 LogQL queries, novelty filtered
+  │     Prometheus  → 10 PromQL queries + alerts with age_minutes
+  │     Loki        → 4 LogQL queries, novelty filtered against a 180 min baseline
   │     Kubernetes  → node conditions, unhealthy pods, warning events
   │
   ├─ 2. TRIM        38,500 chars → 11,000 chars
   │     deduplicate logs, strip scrape metadata, cap lists but keep totals
+  │     budget: (max_model_len − max_tokens − prompt) × 2.8 chars/token
   │
   ├─ 3. RETRIEVE
   │     fastembed   → 384-dim embedding of the signal summary
-  │     pgvector    → top 3 runbooks, top 2 scored past incidents
+  │     pgvector    → top 3 runbooks (top 2 past incidents — disabled, see finding 3)
   │
   ├─ 4. REASON
   │     vLLM        → structured JSON, temperature 0.2
+  │     Langfuse    → prompt text, completion, tokens, prompt_version hash
   │
   └─ 5. STORE
         pgvector    → incidents row, embedded, returns incident_id
@@ -264,157 +326,63 @@ POST /diagnose
 }
 ```
 
-`signals_that_did_not_move` is the field that separates diagnosis from pattern matching. It
-forces the model to state what it **ruled out** — which is how a human distinguishes a
-network fault from a CPU fault from an application fault. It is also the most informative
-thing to score.
+`signals_that_did_not_move` is what separates diagnosis from pattern matching. It forces the
+model to state what it **ruled out** — how a human distinguishes a network fault from a CPU
+fault from an application fault. It is also the most informative field to score, and it
+performed well: correctly eliminating GPU, memory, disk and vLLM in nearly every run, even
+when the primary hypothesis was wrong.
 
-### Log novelty filtering
+### Runbook corpus
 
-The first working diagnosis was wrong, and the log collector was the reason.
+28 entries, every one a real incident from building this cluster. Not synthetic.
 
-It queried the last 15 minutes for lines matching `error|failed|refused|timeout`. On any
-real cluster that is dominated by lines which are **always** present — etcd logs
-`rejected connection on client endpoint` every 30 seconds, forever, from a health probe.
-The agent read that as an incident signal and produced a confident, coherent, wrong
-diagnosis.
+A corpus of generic Kubernetes advice mostly duplicates what the model already knows from
+pretraining. These describe **this** topology and **these** failure modes: a hostPath mount
+shadowed by a later mount, NVMe device names that differ between two identical nodes,
+inotify exhaustion surfacing in an unrelated component an hour before it caused an outage.
 
-The fix compares a 15-minute window against a 180-minute baseline, fingerprints lines by
-collapsing variable parts (UUIDs, IPs, timestamps, numbers), and surfaces only lines that
-are **new** or whose rate rose by 3× or more. A `suppressed_recurring` count tells the model
-that filtering occurred.
-
-The approach has an inherent limitation, which is documented rather than hidden: after a
-cluster restart the baseline window is empty, so nothing is suppressed. The collector
-reports `baseline_lines` and the prompt weights log evidence low when it is small.
-
-### The runbook corpus
-
-28 entries, every one a real incident from building this cluster. Not synthetic examples.
-
-That distinction matters. A corpus of generic Kubernetes advice mostly duplicates what the
-model already knows from pretraining. These describe **this** topology and **these** failure
-modes: the hostPath mount shadowed by a later mount, NVMe device names that differ between
-two identical nodes, inotify exhaustion surfacing in an unrelated component an hour before
-it caused an outage.
-
-Entries are written symptom-first, because symptom is what retrieval matches against.
-Measured retrieval quality: 0.79–0.85 cosine similarity for the correct entry, with 0.15–0.25
-separation from the next result.
+Written symptom-first, because symptom is what retrieval matches against. Measured
+retrieval: **0.79–0.85 cosine similarity** for the correct entry, 0.15–0.25 separation from
+the next result.
 
 ---
 
-## Evaluation methodology
+## Evaluation method
 
-Every diagnosis is stored. Scoring is a separate, human step:
+Every diagnosis is stored. Scoring is a separate human step.
 
 ```bash
+./run-eval.sh tc-delay-200ms "tc netem 200ms delay injected on wg0"
+
 curl -X PATCH "https://agent.example.com/incidents/{id}?\
-ground_truth=<what+was+actually+true>&\
-injected_fault=<what+was+injected>&\
-correct=true"
-```
+ground_truth=<what+was+true>&injected_fault=<what+was+injected>&correct=true"
 
-```bash
 curl https://agent.example.com/incidents/scoreboard
 ```
 
-```json
-{
-  "correct": 0, "wrong": 3, "unscored": 0,
-  "conf_correct": null, "conf_wrong": 0.766
-}
-```
+The scoreboard reports correct/wrong counts and **mean confidence split by correctness** —
+the measurement that determines whether confidence means anything.
 
-**`conf_correct` versus `conf_wrong` is the measurement that matters.** If they converge,
-self-reported confidence is decoration. If correct diagnoses run meaningfully higher, the
-field is usable for triage — low-confidence diagnoses route to a human, high-confidence
-ones could eventually auto-remediate.
+### Built-in ablation
 
-### The built-in ablation
-
-With an empty `runbooks` table the agent takes the identical code path minus retrieval. So
+With an empty `runbooks` table the agent takes the identical code path minus retrieval, so
 measuring whether RAG helps costs nothing:
 
 ```sql
 DELETE FROM runbooks;   -- baseline
--- run the fault catalogue, score it
--- re-seed, run the same catalogue, compare scoreboards
+-- run the catalogue, score it, re-seed, compare scoreboards
 ```
 
-Same model, same prompt, same faults, one variable.
+### Confounds worth knowing about
 
-### Fault catalogue
+**Diagnosing within 5 minutes of an agent restart** invalidated three runs. `pip install` on
+a 2 vCPU node spikes load average to ~2.5 and fires `NodeSystemSaturation`.
 
-| Fault | Injection | Layer | Expected signal |
-|---|---|---|---|
-| Tunnel latency | `tc netem delay 200ms` on `wg0` | host | ICMP probe → 282 ms, `TunnelLatencyHigh` |
-| Packet loss | `tc netem loss 10%` | host | `probe_success` flapping |
-| Jitter | `tc netem delay 80ms 40ms` | host | probe variance widens, mean stable |
-| Bandwidth | `tc tbf rate 1mbit` | host | throughput collapses, latency stable |
-| Pod latency | Chaos Mesh `NetworkChaos` on vLLM | pod | vLLM HTTP probe only |
-| Pod kill | Chaos Mesh `PodChaos` | pod | `probe_success`, Kubernetes events |
-| GPU pressure | `gpu-burn` sidecar | node | DCGM memory and power |
-| Node restart | stop/start an instance | infra | uniform `exit 255 Unknown` across all pods |
-| DNS removal | delete an A record | external | external probe only; **invisible internally** |
+**Diagnosing within 30 minutes of a cluster restart** invalidated one. The
+`restarted_recently` flag uses a 30-minute window, so 50 healthy pods appear unhealthy.
 
-The final row is the interesting one: from inside the cluster everything looks healthy,
-because the failure is entirely external.
-
-### A methodological note
-
-Three prompt fixes were made early, each from a single observed failure. That is
-overfitting — you cannot tell whether a change helped or you drew a different sample. The
-correct procedure, documented in the project and now followed, is to run the full catalogue
-and look at the **pattern** before changing anything.
-
----
-
-## Results so far
-
-**The infrastructure is complete. The measurements are not.**
-
-| Metric | Value |
-|---|---|
-| Scored incidents | 3 |
-| Correct | 0 |
-| Mean confidence when wrong | 0.766 |
-| Mean confidence when correct | no data |
-
-All three wrong diagnoses were produced against an **unfaulted** cluster — they are
-false positives, not missed detections. Two shared a failure mode:
-
-- **Reading permanent background noise as signal.** Cited etcd connection warnings that had
-  recurred every 30 seconds since the cluster was built. Fixed structurally by the novelty
-  filter.
-- **Confusing a symptom with a cause.** After a node restart, reported "high load due to
-  restarting pods indicating resource contention" — which is the consequence, not the cause.
-  The uniform `exit 255 Unknown` signature across 40 pods in unrelated namespaces can only
-  be an infrastructure event.
-
-Worth recording what it got right, because the elimination reasoning was sound:
-
-- `signals_that_did_not_move` correctly ruled out GPU, memory, disk and vLLM every time
-- It **ignored irrelevant retrieved runbooks** rather than forcing a match — the specific
-  failure mode that makes RAG dangerous
-- It **flagged a missing metric** rather than assuming a value, which surfaced a real bug:
-  `node_load1 / count(...) by (instance)` returns empty because the operands carry different
-  label sets. The model found a collector defect that had gone unnoticed.
-
-Verified baselines used for comparison:
-
-```
-Tunnel RTT           min 80.0 / avg 82.2 / max 94.6 / mdev 3.4 ms
-Tunnel throughput    30 Mbit/s (4 parallel streams)
-NCCL 2-node busbw    0.44 – 0.58 GB/s at 128 MB   ← ±25% run-to-run variance
-Pod route MTU        1370
-vLLM cold start      5–10 min;  warm 1–2 min
-Diagnosis latency    30–90 s
-```
-
-**The 25% NCCL variance is a finding in itself:** any injected fault producing less than
-that change is indistinguishable from noise on shared-tenancy hardware. It sets a floor on
-what this lab can detect.
+**Diagnosing during an unnoticed real fault** invalidated two, and made one "control" run
+misleading.
 
 ---
 
@@ -422,22 +390,30 @@ what this lab can detect.
 
 ```
 docs/
-  hybrid-k8s-build-commands.md      cluster + WireGuard, phase 1
+  eval-results.md                   ← findings, ablations, scored incidents
+  fault-catalogue-protocol.md       12-case injection protocol
+  hybrid-k8s-build-commands.md      cluster + WireGuard
   hybrid-k8s-as-built-record.md     configuration reference
   observability-chaos-commands.md   Prometheus, Loki, Alloy, probes, Chaos Mesh
-  gpu-phase-commands.md             GPU nodes, NCCL, vLLM
+  gpu-phase-commands.md             GPU nodes, NCCL, single-GPU vLLM
+  pipeline-parallelism-setup.md     Ray, 14B across 2 GPUs
   agent-phase-commands.md           pgvector, agent, RAG, eval loop
   gateway-api-https-setup.md        Cilium Gateway, cert-manager, DNS
-  otel-tracing-setup.md             Tempo, OpenTelemetry instrumentation
+  otel-tracing-setup.md             Tempo, OpenTelemetry
+  langfuse-setup.md                 LLM tracing, prompt versioning
 
 manifests/
-  pgvector.yaml                     Postgres 17 + vector extension
-  sre-agent-v2.1.yaml               agent, RBAC, ConfigMap-mounted code
-  tempo-values.yaml                 Tempo Helm values
+  pgvector.yaml
+  sre-agent-v2.1.yaml
+  vllm-pipeline-parallel.yaml
+  tempo-values.yaml
+
+scripts/
+  run-eval.sh                       inject → diagnose → record → scoring command
 
 data/
-  runbook-seed.json                 20 runbook entries
-  runbook-seed-additional.json      8 further entries
+  runbook-seed.json                 20 entries
+  runbook-seed-additional.json       8 entries
 ```
 
 Each `docs/` file follows the same structure: design decisions with rationale, ordered
@@ -448,57 +424,55 @@ values. **Every gotcha listed was encountered during the build**, not anticipate
 
 ## Reproducing this
 
-The documentation is written to be executed in order, but this is a lab, not a product.
-Expect to adapt IP addresses, hostnames and instance IDs throughout.
-
-Approximate running cost:
+Documentation is written to be executed in order, but this is a lab, not a product. Expect
+to adapt IPs, hostnames and instance IDs throughout.
 
 | Component | Cost |
 |---|---|
-| Control plane, t3.large on-demand | ~$60/month |
+| Control plane, t3.large | ~$60/month |
 | 2 × g5.xlarge on-demand | **~$2.01/hour** — stop when idle |
-| EBS, S3, Elastic IP | ~$15/month |
+| EBS, S3, Elastic IP | ~$16/month |
 | On-prem VM | existing hardware |
 
-GPU nodes dominate. They are only required for vLLM and NCCL work; the observability, chaos
-and agent-development phases run entirely on the control plane.
+GPU nodes dominate. **Pipeline parallelism removes the ability to stop one independently** —
+both must be running, and a cold start takes ~10 minutes including a 41.7 GiB S3 restore on
+each.
 
-**Prerequisites that are easy to miss:** a G-series vCPU quota increase (often zero on new
-accounts, and approval can take a day), and an Elastic IP allocated before configuring
-WireGuard.
+**Prerequisites easy to miss:** a G-series vCPU quota increase (often zero on new accounts,
+approval can take a day), and an Elastic IP allocated before configuring WireGuard.
 
 ---
 
 ## Known limitations
 
-**Single control plane.** No etcd quorum, no HA. A control plane failure takes the cluster
-down. Acceptable for a lab; the documentation says so rather than pretending otherwise.
+**Single control plane.** No etcd quorum, no HA. Acceptable for a lab; documented rather
+than hidden.
 
 **The control plane is 2 vCPU and hosts the entire observability stack.** Prometheus,
-Grafana, Loki, Tempo, Alertmanager, pgvector and the agent all run alongside etcd and the
-apiserver. It works — measured at 30% CPU and 65% memory — but it is architecturally odd and
-means `NodeSystemSaturation` fires on transient load spikes.
+Grafana, Loki, Tempo, Alertmanager, pgvector and the agent alongside etcd and the apiserver.
+It works — ~30% CPU, ~65% memory — but it is architecturally odd and means
+`NodeSystemSaturation` fires on transient spikes, which has repeatedly confounded the eval.
 
 **Three public endpoints have no authentication.** The SRE agent, Hubble UI and Chaos Mesh
 dashboard are protected only by a security group rule scoped to one IP. The Chaos dashboard
-runs with `securityMode: false`, meaning anyone who reaches it can delete pods.
+runs with `securityMode: false`.
 
-**The agent diagnoses; it does not remediate.** This is deliberate — read-only RBAC is the
-safeguard — but it limits what "SRE agent" can claim.
+**The agent diagnoses; it does not remediate.** Deliberate — read-only RBAC is the safeguard
+— but it limits what "SRE agent" can claim.
 
-**Accuracy is unmeasured.** Three scored incidents, zero correct, all against an unfaulted
-cluster.
+**Accuracy is 6 of 17.** With the caveat that most failures trace to signal-set defects that
+are now identified and partially fixed.
 
-**No multi-node NCCL over `hostNetwork`.** Attempted and abandoned; the MPI launcher's sshd
-collides with the host sshd on port 22 when host networking is enabled. The MTU 1370 versus
-9001 comparison remains unmeasured.
+**Prompt versions are unrecorded for incidents 1–21.** Tracking was added afterwards.
+
+**No multi-node NCCL over `hostNetwork`.** Attempted and abandoned — the MPI launcher's sshd
+collides with the host sshd on port 22. The MTU 1370 versus 9001 comparison is unmeasured.
 
 ---
 
 ## Operational lessons
 
-The most transferable output of this project. Each was encountered, diagnosed and
-documented.
+The most transferable output. Each was encountered, diagnosed and documented.
 
 ### Failures that produce silence, not errors
 
@@ -513,9 +487,20 @@ The recurring theme. Kubernetes reports many misconfigurations as "not yet" rath
 | Pod bound a `hostPath` before the mount existed | 15 GB written to the wrong disk, invisible |
 | `tar` failed in a pipe to `aws s3 cp` | a 10 KiB "backup" that looked valid |
 | String `.replace()` missed ConfigMap indentation | instrumentation present but never wired in |
+| `/runbooks/seed` had no idempotency | duplicates silently halved retrieval quality |
 
 **When something simply does not happen, check admission-time constraints and mount state
 before reading application logs.**
+
+### Four readiness and ordering deadlocks
+
+Every one had correct components and wrong ordering semantics, and none errored:
+
+- `prepare-instance-store` versus kubelet — pod bound a hostPath before the mount existed
+- cert-manager versus DNS — CoreDNS cached NXDOMAIN from before the record existed
+- Langfuse web versus Postgres — no init container, races on every install
+- **Ray head versus worker versus DNS** — head waits for worker, worker waits for DNS, DNS
+  excludes the head because it is not Ready. Fixed with `publishNotReadyAddresses: true`
 
 ### Things that work until a restart
 
@@ -525,18 +510,19 @@ Four faults stayed dormant for hours and surfaced together on the first stop/sta
 - Stop/start wipes the instance store's **filesystem**, not just its data
 - `nofail` in `/etc/fstab` converts a boot failure into a silent one
 - NVMe device names are **not stable**: `nvme0n1` was the EBS root on one node and the
-  instance store on another, same AMI, same launch. A script that formats by assumed name
-  will eventually format the wrong disk.
+  instance store on another, same AMI, same launch. **A script that formats by assumed name
+  will eventually format the wrong disk.**
 
 **Validate anything a hand-run script configured with an actual reboot.**
 
 ### When a summary contradicts its detail, trust the detail
 
-- `cilium status` reported `Operator: OK` while every agent logged the operator as the thing
-  it was waiting on. The operator was running, just stale — `rollOutCiliumPods` restarts
-  agents, not the operator.
-- `kubectl patch svc` reported `service patched` while the value silently disappeared,
-  because Cilium's gateway controller owns that Service and reverts external edits.
+- `cilium status` reported `Operator: OK` while every agent logged the operator as what it
+  was waiting on — it was running, just stale
+- `kubectl patch svc` reported `service patched` while the value silently disappeared;
+  Cilium's gateway controller owns that Service
+- `helm upgrade` changed a database password client-side while the server kept the original,
+  because Bitnami charts set credentials only on first init of an empty data dir
 
 ### MTU is the diagnosis you will not reach on your own
 
@@ -545,19 +531,20 @@ presents as an application bug.
 
 Cilium's `MTU` Helm value is the **underlay** MTU; Cilium subtracts encapsulation overhead
 itself. Pre-subtracting yields a pod MTU 50 bytes too small — which still *works*, because
-TCP clamps MSS to the route MTU. Nothing errors. You lose payload capacity silently.
+TCP clamps MSS to the route MTU. Nothing errors; you lose payload capacity silently.
 
 `ip link` and `ip route` legitimately disagree inside a pod. **`ip route` is the number that
 matters.**
 
 ### Measurement errors masquerade as configuration errors
 
-Three separate cases where a test could not detect what it claimed to:
+Cases where a test could not detect what it claimed to:
 
 - `ip -br link` omits the MTU column, so the check returned nothing useful
 - Underlay path MTU tested from inside a pod, which cannot emit packets larger than its own
   interface MTU
 - `grep -i otel` on environment variables, which cannot match `OTLP_ENDPOINT`
+- `--sort-by=creationTimestamp` picking a stale ReplicaSet's pod and showing pre-fix logs
 
 **Verify that a test can detect the failure it is checking for, before trusting a green
 result.**
@@ -575,17 +562,19 @@ kubectl -n <ns> get --raw "/api/v1/namespaces/<ns>/services/<svc>:<port>/proxy/<
 
 ## Roadmap
 
-**Next:** run the fault catalogue, score a dozen incidents, and publish accuracy plus the
-confidence calibration split. That converts this from a system that poses a question into
-one that answers it.
+**Next, in value order** — see [`docs/eval-results.md`](docs/eval-results.md) for detail:
 
-**Then:**
+| Ablation | Change | Tests |
+|---|---|---|
+| **E — baselines** | reference ranges in the system prompt | the dominant failure mode; 5 of 11 failures |
+| **F — signal completeness** | add `probe_http_duration_seconds` phases | whether it reasons badly or reasons over impoverished signals |
+| **G — runbook RAG** | `books = []` | whether retrieval helps at all |
+| **H — self-instrumentation** | `subsystem_status` in the output | finding 4 |
 
-- RAG ablation — the same catalogue with and without the runbook corpus
-- Model comparison — 3B versus 7B versus quantised 13B on identical faults
-- Signal ablation — metrics only, versus metrics + logs, versus + traces
-- Tool-calling, only if single-snapshot diagnosis plateaus
-- `hostNetwork` NCCL, to measure the MTU 1370 versus 9001 cost
+E and F are two-line changes addressing seven of eleven failures between them.
+
+**Untested catalogue cases:** early detection before an alert fires (high value — directly
+tests finding 2), pod kill, node restart with the runbook present.
 
 **Not planned:** more components. The marginal service adds nothing to the question the
 project exists to answer.

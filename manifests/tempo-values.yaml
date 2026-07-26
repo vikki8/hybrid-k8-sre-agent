@@ -1,0 +1,52 @@
+# Tempo — single binary, filesystem storage, OTLP receivers
+#
+# helm repo add grafana https://grafana.github.io/helm-charts
+# helm repo update
+# helm show values grafana/tempo | head -80     # verify this structure first
+# helm install tempo grafana/tempo -n monitoring -f tempo-values.yaml
+
+tempo:
+  retention: 168h
+
+  storage:
+    trace:
+      backend: local
+      local:
+        path: /var/tempo/traces
+      wal:
+        path: /var/tempo/wal
+
+  # Accept traces over OTLP on both transports.
+  receivers:
+    otlp:
+      protocols:
+        grpc:
+          endpoint: 0.0.0.0:4317
+        http:
+          endpoint: 0.0.0.0:4318
+
+  # Generate RED metrics from spans and write them to Prometheus.
+  # This is what makes "p95 latency of the llm_call span" queryable in PromQL.
+  metricsGenerator:
+    enabled: true
+    remoteWriteUrl: http://kps-kube-prometheus-stack-prometheus.monitoring.svc:9090/api/v1/write
+
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 1Gi
+
+nodeSelector:
+  kubernetes.io/hostname: ip-172-31-27-239.ec2.internal
+
+persistence:
+  enabled: true
+  storageClassName: local-path
+  size: 10Gi
+
+serviceMonitor:
+  enabled: true
+  additionalLabels:
+    release: kps
