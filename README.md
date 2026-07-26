@@ -589,11 +589,3 @@ one that answers it.
 
 **Not planned:** more components. The marginal service adds nothing to the question the
 project exists to answer.
-
----
-
-## Acknowledgements
-
-Built and debugged over roughly 24 hours. Every command in the documentation was executed;
-every gotcha listed was encountered. Where an approach failed, the failure is documented
-alongside the fix rather than quietly replaced.
